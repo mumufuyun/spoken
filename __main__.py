@@ -5,7 +5,7 @@ Spoken 主入口 — 串联所有模块。
 启动流程：
   1. 初始化日志
   2. 加载配置（config/settings.py）
-  3. 初始化 ASR 引擎（Windows 原生 / 讯飞实时）
+  3. 初始化 ASR 引擎（Windows Speech / Qwen Realtime）
   4. 初始化文本注入器
   5. 初始化 AI 处理器
   6. 构建流水线（Pipeline）和状态控制器（StateController）
@@ -53,6 +53,7 @@ import logging
 import os
 import signal
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -81,6 +82,10 @@ class SpokenApp:
         # 各模块实例，setup() 后才可用
         self._settings = None
         self._asr_engine = None
+        self._asr_service = None
+        self._credential_store = None
+        self._settings_service = None
+        self._ui_host = None
         self._audio_capture = None
         self._dispatcher = None
         self._ai_processor = None
@@ -91,6 +96,11 @@ class SpokenApp:
 
         # 中断信号：Esc 按下时设置，由正在运行的流程自行检查并优雅退出
         self._interrupt_requested = False
+        self._asr_start_done = threading.Event()
+        self._asr_start_done.set()
+        self._asr_ui_lock = threading.Lock()
+        self._asr_received_partial = threading.Event()
+        self._latest_partial_text = ""
 
         # ASR 模式："realtime" 或 "batch"
         self._asr_mode: str = "realtime"
@@ -153,8 +163,6 @@ class SpokenApp:
 
         # ── 4. 初始化 ASR 引擎 ────────────────────────────────────
         self._setup_asr()
-        # 降级同步：如果实际引擎与配置不一致，更新配置和托盘初始状态
-        self._sync_actual_engine_to_config()
 
         # ── 5. 初始化录音器 ────────────────────────────────────────
         self._setup_audio()
@@ -171,11 +179,11 @@ class SpokenApp:
         # ── 9. 注册热键 ────────────────────────────────────────────
         self._setup_hotkeys()
 
-        # ── 10. 初始化系统托盘 ─────────────────────────────────────
-        self._setup_tray()
-
-        # ── 11. 初始化实时识别浮窗 ────────────────────────────────
+        # ── 10. 初始化 UIHost（浮窗 + 设置中心）────────────────────
         self._setup_overlay()
+
+        # ── 11. 初始化系统托盘 ─────────────────────────────────────
+        self._setup_tray()
 
         # ── 12. 启动自检 ──────────────────────────────────────────
         self._run_health_check()
@@ -201,17 +209,15 @@ class SpokenApp:
         """自动修复已知的遗留配置问题。
 
         修复列表：
-        1. toggle_record 从 "win+space" 改为 "alt+r"
-           （旧版本默认快捷键与系统输入法切换冲突）
+        1. 旧版快捷键统一迁移为固定的 "alt+a"。
         """
         if not self._settings:
             return
 
-        # 修复旧版快捷键：win+space → alt+r
-        current_hotkey = self._settings.get("hotkey", "toggle_record", default="alt+r")
-        if current_hotkey == "win+space":
-            logger.info("检测到遗留快捷键配置: toggle_record=win+space，自动修复为 alt+r")
-            self._settings.set_and_save_async("hotkey", "toggle_record", "alt+r")
+        current_hotkey = self._settings.get("hotkey", "toggle_record", default="alt+a")
+        if not str(current_hotkey).strip() or str(current_hotkey).strip().lower() == "win+space":
+            logger.info("检测到空或遗留系统冲突快捷键，自动修复为 alt+a")
+            self._settings.set_and_save_async("hotkey", "toggle_record", "alt+a")
 
     def _setup_logging(self, override_level: Optional[str] = None) -> None:
         """初始化日志系统。"""
@@ -234,112 +240,37 @@ class SpokenApp:
             logger.error("日志初始化失败（使用基础配置）: %s", e)
 
     def _setup_asr(self) -> None:
-        """初始化 ASR 引擎。
+        """Initialize the configured provider with Windows fallback."""
+        from .config.credentials import get_default_store
+        from .core.asr_service import ASRService
 
-        支持 3 条实时识别路径：
-          1. meituan   → 美团内部 ASR 服务（WebSocket）
-          2. xunfei    → 讯飞实时转写（云端 WebSocket）
-          3. windows   → Windows 原生 SpeechRecognizer
-        """
-        from .asr.factory import load_windows_engine, load_xunfei_engine
-
-        asr_cfg = self._settings.get_section("asr")
+        self._credential_store = get_default_store()
         self._asr_mode = "realtime"
-        provider = str(asr_cfg.get("realtime_provider", "xunfei")).lower()
-        self._asr_engine = None
-
-        # V3: 支持 meituan 引擎及降级策略
-        load_plans = {
-            "meituan": ["meituan", "xunfei", "windows"],
-            "xunfei": ["xunfei", "windows"],
-            "windows": ["windows", "xunfei"],
-        }
-        plan = load_plans.get(provider)
-        if plan is None:
-            logger.warning("未知 realtime_provider=%s，回退按 xunfei 策略加载", provider)
-            plan = load_plans["xunfei"]
-
-        for p in plan:
-            if p == "windows":
-                logger.info("尝试 Windows 原生语音识别...")
-                engine = load_windows_engine(
-                    asr_cfg,
-                    on_partial_text=self._on_partial_text,
-                    on_final_text=self._on_final_text_callback,
-                )
-            elif p == "meituan":
-                logger.info("尝试美团内部 ASR...")
-                engine = self._load_meituan_engine(asr_cfg)
-            else:
-                logger.info("尝试讯飞实时转写...")
-                engine = load_xunfei_engine(
-                    asr_cfg,
-                    on_partial_text=self._on_partial_text,
-                    on_final_text=self._on_final_text_callback,
-                )
-
-            if engine is not None:
-                self._asr_engine = engine
-                logger.info("[OK] 主引擎就绪: %s", engine)
-                return
-
-        logger.error("所有 ASR 引擎均加载失败")
-        sys.exit(1)
-
-    def _load_meituan_engine(self, asr_cfg: dict):
-        """加载美团 ASR 引擎。"""
+        self._asr_service = ASRService(
+            self._settings.get_section("asr"),
+            self._credential_store,
+            on_fallback=self._on_asr_fallback,
+        )
         try:
-            from .asr.meituan_asr import MeituanASREngine
+            self._asr_engine = self._asr_service.load()
+        except Exception as exc:
+            # Speech services and microphone policy can be temporarily unavailable
+            # during Windows sign-in/resume.  Keep the tray and settings center alive
+            # so the user can inspect diagnostics and retry on the next recording.
+            self._asr_engine = None
+            logger.error("ASR 初始化失败，应用将以诊断模式继续运行: %s", exc)
+        else:
+            logger.info("[OK] ASR 引擎就绪: %s", self._asr_service.provider)
 
-            mt_cfg = asr_cfg.get("meituan", {})
-            engine = MeituanASREngine(
-                endpoint=mt_cfg.get("endpoint", "wss://asr.sankuai.com/v1/realtime"),
-                app_key=mt_cfg.get("app_key", ""),
-                app_secret=mt_cfg.get("app_secret", ""),
-                language=asr_cfg.get("language", "zh"),
-                max_duration=mt_cfg.get("max_duration_sec", 3600),
-                on_partial_text=self._on_partial_text,
-                on_final_text=self._on_final_text_callback,
-            )
-            engine.load()
-            return engine
-        except Exception as e:
-            logger.warning("美团 ASR 引擎加载失败: %s", e)
-            return None
-
-    def _sync_actual_engine_to_config(self, requested: str = "") -> str:
-        """根据实际加载的引擎同步配置和托盘状态，处理降级场景。
-
-        Returns:
-            实际加载的 provider 名（"meituan"/"xunfei"/"windows"）
-        """
-        engine_class_to_provider = {
-            "MeituanASREngine": "meituan",
-            "XunfeiRealtimeEngine": "xunfei",
-            "WindowsSpeechEngine": "windows",
-        }
-        actual_name = type(self._asr_engine).__name__ if self._asr_engine else ""
-        actual = engine_class_to_provider.get(actual_name, requested or "xunfei")
-        requested = requested or self._settings.get("asr", "realtime_provider", "xunfei")
-        if actual != requested:
-            logger.info("引擎降级同步: 请求 %s, 实际 %s", requested, actual)
-            self._settings._config["asr"] = self._settings._config.get("asr", {})
-            self._settings._config["asr"]["realtime_provider"] = actual
-            if self._tray_icon:
-                self._tray_icon.set_engine(actual)
-                # 降级时弹出托盘通知，避免用户困惑
-                reason = ""
-                if requested == "meituan":
-                    reason = "美团 ASR 未配置 app_key/app_secret"
-                elif requested == "windows":
-                    reason = "Windows 语音识别未授权或缺少 winsdk"
-                elif requested == "xunfei":
-                    reason = "讯飞 ASR 未配置密钥或缺少 websockets"
-                self._tray_icon.notify(
-                    "引擎已降级",
-                    f"{reason}，已自动降级到 {actual} 引擎继续工作。",
-                )
-        return actual
+    def _on_asr_fallback(self, message: str) -> None:
+        logger.warning(message)
+        self._asr_engine = self._asr_service.engine if self._asr_service else self._asr_engine
+        if self._pipeline and self._asr_engine:
+            self._pipeline.asr_engine = self._asr_engine
+        if self._overlay:
+            self._overlay.set_state("notice", text=message)
+        if self._tray_icon:
+            self._tray_icon.notify("语音引擎已降级", message)
 
     def _setup_audio(self) -> None:
         """初始化录音器（batch 模式已移除，此模块当前仅作兼容性保留）。"""
@@ -381,16 +312,24 @@ class SpokenApp:
                 "-",
                 default_mode,
             )
-            logger.info("AI 润色已禁用，Mode B-F 将直接使用原始识别结果")
+            logger.info("AI 场景处理已禁用，Mode B-F 将直接使用原始识别结果")
             return
 
         from .ai.processor import AIProcessor
-        mode_cfg = self._settings.get_section("mode")
+        ai_cfg = dict(ai_cfg)
+        credential_id = str(ai_cfg.get("credential_id", ""))
+        try:
+            ai_cfg["api_key"] = self._credential_store.get(credential_id)
+        except Exception as exc:
+            logger.warning("读取 AI 凭据失败: %s", exc)
+            ai_cfg["api_key"] = ""
+        modes = self._settings.get_section("modes")
+        mode_cfg = {"prompts": {mode: data.get("prompt", "") for mode, data in modes.items()}}
         self._ai_processor = AIProcessor.from_config(ai_cfg, mode_config=mode_cfg)
 
         key_source = {
-            "environment": "environment (SPOKEN_AI_API_KEY)",
-            "config": "config ([ai].api_key)",
+            "environment": "environment",
+            "config": "Windows Credential Manager",
             "missing": "missing",
         }.get(self._ai_processor.key_source, self._ai_processor.key_source)
         logger.info(
@@ -404,8 +343,8 @@ class SpokenApp:
 
         if not self._ai_processor.is_enabled():
             logger.warning(
-                "AI 润色已在配置中启用，但未找到 API Key。"
-                "请设置环境变量 SPOKEN_AI_API_KEY。"
+                "AI 场景处理已在配置中启用，但未找到 API Key。"
+                "请在设置中心保存 API Key。"
                 "当前将在 Mode B-F 下自动降级为 Mode A。"
             )
         logger.info("AI 处理器已初始化: %s", self._ai_processor)
@@ -429,41 +368,25 @@ class SpokenApp:
 
     def _setup_hotkeys(self) -> None:
         """注册全局热键。"""
-        from .hotkey.manager import HotkeyManager, PushToTalkHotkey, ToggleRecordHotkey
-        hotkey_cfg = self._settings.get_section("hotkey")
+        from .hotkey.manager import HotkeyManager, ToggleRecordHotkey
 
-        record_combo    = str(hotkey_cfg.get("toggle_record", "alt+r"))
-        switch_combo    = str(hotkey_cfg.get("switch_mode",   "alt+m"))
-        interrupt_combo = str(hotkey_cfg.get("interrupt",     "esc"))
-        record_mode = str(hotkey_cfg.get("record_mode", "toggle")).strip().lower()
+        record_combo = str(self._settings.get("hotkey", "toggle_record", default="alt+a"))
+        interrupt_combo = "esc"
 
         self._hotkey_manager = HotkeyManager()
-
-        if record_mode in ("push_to_talk", "push", "hold", "ptt"):
-            self._toggle_hotkey = PushToTalkHotkey(
-                combo=record_combo,
-                on_start=self._on_record_start,
-                on_stop=self._on_record_stop,
-            )
-            self._hotkey_manager.register_raw_hook(self._toggle_hotkey.handle_event)
-            record_mode_label = "按住说话"
-        else:
-            self._toggle_hotkey = ToggleRecordHotkey(
-                combo=record_combo,
-                on_start=self._on_record_start,
-                on_stop=self._on_record_stop,
-            )
-            self._hotkey_manager.register(record_combo, self._toggle_hotkey.handle)
-            record_mode_label = "切换录音"
-
-        self._hotkey_manager.register(switch_combo, self._on_switch_mode)
+        self._toggle_hotkey = ToggleRecordHotkey(
+            combo=record_combo,
+            on_start=self._on_record_start,
+            on_stop=self._on_record_stop,
+        )
+        self._hotkey_manager.register(record_combo, self._toggle_hotkey.handle)
         self._hotkey_manager.register(interrupt_combo, self._on_interrupt)
 
         try:
             self._hotkey_manager.start()
             logger.info(
-                "热键已注册: 录音(%s)=%s, 切换模式=%s, 中断=%s",
-                record_mode_label, record_combo, switch_combo, interrupt_combo,
+                "热键已注册: %s 开始/停止录音, Esc 取消",
+                record_combo,
             )
         except ImportError as e:
             if "keyboard 未安装" in str(e):
@@ -471,18 +394,13 @@ class SpokenApp:
                 logger.error("请运行: pip install keyboard")
             else:
                 logger.error("热键注册失败（keyboard 导入异常）: %s", e)
-            sys.exit(1)
+            raise RuntimeError("热键组件不可用") from e
         except Exception as e:
             logger.error("热键注册失败（可能需要管理员权限）: %s", e)
-            logger.warning("程序将继续运行，但热键可能不可用")
+            raise RuntimeError(str(e)) from e
 
     def _setup_overlay(self) -> None:
-        """初始化实时识别浮窗（WebView2 渲染）。
-
-        策略：创建 OverlayWindow 对象，但不在此时启动 WebView。
-        WebView2 的 start() 必须在主线程调用，
-        将在 run() 中通过 start_webview() 在主线程启动。
-        """
+        """Create a single UI host for the overlay and settings center."""
         # 先进行环境诊断，提前发现 WebView2 / pythonnet 缺失
         try:
             from .overlay.diagnose import diagnose_overlay_environment, get_webview2_download_url
@@ -497,14 +415,21 @@ class SpokenApp:
                             "请下载安装: %s",
                             get_webview2_download_url(),
                         )
-                self._overlay = None
-                return
         except Exception as e:
             logger.debug("浮窗环境诊断失败（继续尝试创建）: %s", e)
 
         try:
-            from .overlay.window import OverlayWindow
-            self._overlay = OverlayWindow()
+            from .core.settings_service import SettingsService
+            from .ui.host import UIHost
+            self._settings_service = SettingsService(
+                self._settings,
+                self._credential_store,
+                apply_callback=self._apply_runtime_config,
+                status_callback=self._runtime_status,
+            )
+            self._ui_host = UIHost(self._settings_service)
+            self._overlay = self._ui_host.overlay
+            self._overlay.apply_appearance(self._settings.get_section("appearance"))
             # 先同步到 Pipeline，确保录音回调能找到 overlay
             if self._pipeline:
                 self._pipeline.set_overlay(self._overlay)
@@ -515,7 +440,7 @@ class SpokenApp:
 
         # 注册为状态观察者
         if self._state_ctrl and self._overlay:
-            self._state_ctrl.add_observer(_OverlayAdapter(self._overlay))
+            self._state_ctrl.add_observer(_OverlayAdapter(self._overlay, self._settings))
             logger.info("浮窗对象已创建，将在主线程启动 WebView2")
 
     def _setup_tray(self) -> None:
@@ -525,16 +450,17 @@ class SpokenApp:
 
         # 获取当前 ASR 引擎配置
         asr_cfg = self._settings.get_section("asr")
-        current_engine = str(asr_cfg.get("realtime_provider", "xunfei")).lower()
+        current_engine = str(asr_cfg.get("provider", "windows")).lower()
 
         self._tray_icon = TrayIcon(
             on_mode_change=self._on_tray_mode_change,
             on_quit=self._on_quit,
             on_view_log=self._on_view_log,
             on_pause_resume=self._on_pause_resume,
-            on_engine_change=self._on_engine_change,
+            on_open_settings=self._on_open_settings,
             initial_mode=self._state_ctrl.mode_str,
             initial_engine=current_engine,
+            modes=self._settings.get_section("modes"),
             show_mode_indicator=bool(tray_cfg.get("show_mode_indicator", True)),
             done_flash_ms=int(tray_cfg.get("done_flash_ms", 1500)),
         )
@@ -551,6 +477,67 @@ class SpokenApp:
             logger.warning("程序将继续运行（无托盘图标）。运行: pip install pystray Pillow")
         except Exception as e:
             logger.warning("托盘图标启动失败，程序继续运行: %s", e)
+
+    def _on_open_settings(self) -> None:
+        if self._ui_host:
+            self._ui_host.open_settings()
+
+    def _runtime_status(self) -> dict:
+        state = self._state_ctrl.state.value if self._state_ctrl else "starting"
+        return {
+            "state": state,
+            "mode": self._state_ctrl.mode_str if self._state_ctrl else "A",
+            "paused": self._paused,
+            "hotkey": {
+                "combo": self._settings.get("hotkey", "toggle_record", default="alt+a") if self._settings else "alt+a",
+                "active": bool(self._hotkey_manager and self._hotkey_manager.is_running),
+            },
+            "asr": self._asr_service.health_check() if self._asr_service else {"loaded": False},
+            "ai": {
+                "enabled": bool(self._ai_processor and self._ai_processor.is_enabled()),
+                "model": self._ai_processor.model_name if self._ai_processor else "",
+            },
+            "pipeline_timings": self._pipeline.last_timings if self._pipeline else {},
+        }
+
+    def _apply_runtime_config(self, config: dict) -> None:
+        """Prepare and atomically swap runtime components while the app is idle."""
+        if self._pipeline and self._pipeline.is_processing:
+            raise RuntimeError("正在录音或处理文本，请结束当前任务后再应用设置")
+        asr_cfg = config.get("asr", {})
+        new_engine = self._asr_service.apply_config(asr_cfg)
+        self._asr_engine = new_engine
+
+        from .ai.processor import AIProcessor
+        ai_cfg = dict(config.get("ai", {}))
+        credential_id = str(ai_cfg.get("credential_id", ""))
+        ai_cfg["api_key"] = self._credential_store.get(credential_id) if ai_cfg.get("enabled") else ""
+        mode_cfg = {"prompts": {m: v.get("prompt", "") for m, v in config.get("modes", {}).items()}}
+        new_ai = AIProcessor.from_config(ai_cfg, mode_config=mode_cfg)
+        old_ai, self._ai_processor = self._ai_processor, new_ai
+        if self._pipeline:
+            self._pipeline.asr_engine = new_engine
+            self._pipeline._ai_processor = new_ai
+        if old_ai:
+            old_ai.close()
+
+        if self._tray_icon:
+            self._tray_icon.set_engine(self._asr_service.provider)
+            self._tray_icon.set_modes(config.get("modes", {}))
+        if self._overlay:
+            self._overlay.apply_appearance(config.get("appearance", {}))
+
+        if self._hotkey_manager:
+            self._hotkey_manager.stop()
+        # Hotkey setup reads Settings, so publish an in-memory snapshot for rebind;
+        # SettingsService persists it only after this callback succeeds.
+        old_config = self._settings._config
+        self._settings._config = config
+        try:
+            self._setup_hotkeys()
+        except Exception:
+            self._settings._config = old_config
+            raise
 
     def _run_health_check(self) -> None:
         """启动自检：验证关键模块是否就绪。"""
@@ -594,15 +581,29 @@ class SpokenApp:
 
     def _on_partial_text(self, text: str) -> None:
         """流式识别 partial result 回调（仅 realtime 模式）。"""
-        logger.info("[流式识别中] %s", text)
-        if self._overlay and text:
-            self._overlay.update_text(text)
+        if self._interrupt_requested:
+            return
+        logger.debug("收到流式识别增量: chars=%d", len(text or ""))
+        if text:
+            with self._asr_ui_lock:
+                self._latest_partial_text = text
+                self._asr_received_partial.set()
+                if self._overlay:
+                    self._overlay.update_text(text)
     def _on_final_text_callback(self, text: str) -> None:
         """流式识别 final result 回调（仅 realtime 模式）。"""
-        logger.info("[流式识别完成] %s", text[:60] if text else "(空)")
+        logger.info("收到流式识别分段: chars=%d", len(text or ""))
 
     def _on_record_start(self) -> None:
         """录音开始回调（热键按下时触发）。"""
+        # Esc 取消启动后，旧 ASR 线程可能仍在退出。禁止重叠启动，避免
+        # 新会话清除旧会话的取消信号。
+        if not self._asr_start_done.is_set():
+            logger.info("上一语音会话仍在清理，忽略本次录音热键")
+            if self._toggle_hotkey:
+                self._toggle_hotkey.reset()
+            return
+
         # 清除中断标志，确保新录音流程不受上次 Esc 残留影响
         self._interrupt_requested = False
 
@@ -649,11 +650,25 @@ class SpokenApp:
                 self._toggle_hotkey.reset()
             return
 
+        self._asr_start_done.clear()
+        self._asr_received_partial.clear()
+        self._latest_partial_text = ""
+        self._asr_service.prepare_start()
+
         # 记录当前焦点窗口（用于后续注入）
         if self._dispatcher:
             self._dispatcher.capture_focus()
 
-        startup_text = "正在启动语音引擎..."
+        asr_health = self._asr_service.health_check() if self._asr_service else {}
+        prewarmed = bool(asr_health.get("prewarmed"))
+        startup_state = "starting"
+        startup_text = (
+            "连接已就绪，正在打开麦克风..."
+            if prewarmed
+            else "正在建立语音识别连接，请稍候..."
+        )
+        startup_started_at = time.monotonic()
+        startup_feedback_done = threading.Event()
 
         # 统一状态流程：启动中 -> 识别中 -> AI处理中 -> 注入中
         self._state_ctrl.set_state("starting")
@@ -661,24 +676,90 @@ class SpokenApp:
         # 显示识别浮窗（立刻显示，不等 ASR 启动）
         if self._overlay:
             logger.info("调用 overlay.show(), overlay=%s", self._overlay)
-            self._overlay.show(icon="🎙️", state="starting", text=startup_text)
-            self._overlay.set_mode(self._state_ctrl.mode_str)
+            self._overlay.show(icon="🎙️", state=startup_state, text=startup_text)
+            self._overlay.set_mode(self._mode_label(self._state_ctrl.mode_str))
         else:
             logger.warning("浮窗对象为 None，跳过显示")
 
+        # Cold starts can take several seconds. Keep the message moving so the
+        # user can distinguish an active connection attempt from a frozen UI.
+        def _startup_feedback_loop() -> None:
+            elapsed_sec = 0
+            while not startup_feedback_done.wait(timeout=1.0):
+                elapsed_sec += 1
+                if self._interrupt_requested:
+                    return
+                if not self._overlay:
+                    continue
+                if prewarmed:
+                    message = f"连接已就绪，正在打开麦克风（{elapsed_sec} 秒）..."
+                elif elapsed_sec < 4:
+                    message = f"正在建立语音识别连接（{elapsed_sec} 秒）..."
+                else:
+                    message = f"连接耗时较长，仍在尝试（{elapsed_sec} 秒）；按 Esc 可取消"
+                self._overlay.set_state("starting", text=message)
+
+        threading.Thread(
+            target=_startup_feedback_loop,
+            daemon=True,
+            name="asr-start-feedback",
+        ).start()
+
         # 在后台线程启动 ASR，避免阻塞浮窗显示
         def _start_asr_async():
-            _fallback_succeeded = False
+            started = False
             try:
-                self._asr_engine.start()
-                # 启动完成后进入识别中状态
+                if self._interrupt_requested:
+                    return
+                from .asr.engine import RealtimeASRCallbacks
+                callbacks = RealtimeASRCallbacks(
+                    partial=self._on_partial_text,
+                    final_segment=self._on_final_text_callback,
+                    completed=lambda _text: None,
+                    error=lambda message: logger.warning("ASR 会话错误: %s", message),
+                )
+                self._asr_service.start(callbacks)
+                if self._interrupt_requested:
+                    startup_feedback_done.set()
+                    self._asr_service.cancel()
+                    if self._overlay:
+                        self._overlay.dismiss()
+                    self._state_ctrl.set_state("ready")
+                    return
+                self._asr_engine = self._asr_service.engine
+                if self._pipeline and self._asr_engine:
+                    self._pipeline.asr_engine = self._asr_engine
+                # start() 返回表示连接、会话和麦克风均已真正就绪。先给出
+                # 明确的“可以说话”反馈；收到首个 partial 后前端自动切换
+                # 为普通“识别中”状态。
+                startup_feedback_done.set()
                 self._state_ctrl.set_state("recognizing")
-                if self._overlay:
-                    self._overlay.set_state("recognizing")
-                logger.info("【流式录音开始】等待用户说话...")
+                with self._asr_ui_lock:
+                    if self._overlay:
+                        if self._asr_received_partial.is_set():
+                            self._overlay.set_state(
+                                "recognizing",
+                                text=self._latest_partial_text,
+                            )
+                        else:
+                            self._overlay.set_state(
+                                "ready_to_speak",
+                                text="语音引擎已就绪，可以开始说话",
+                            )
+                logger.info(
+                    "【流式录音就绪】可以开始说话，启动耗时=%dms",
+                    round((time.monotonic() - startup_started_at) * 1000),
+                )
+                started = True
 
                 # 录音启动成功
             except OSError as e:
+                startup_feedback_done.set()
+                if self._interrupt_requested:
+                    if self._overlay:
+                        self._overlay.dismiss()
+                    self._state_ctrl.set_state("ready")
+                    return
                 # Windows 语音策略未同意等系统级错误
                 logger.error("流式录音启动失败: %s", e)
                 err_str = str(e)
@@ -688,17 +769,18 @@ class SpokenApp:
                     logger.error(
                         "Windows 在线语音识别策略未同意。"
                         "请打开 Windows 设置 → 隐私和安全性 → 语音 → 开启「在线语音识别」，"
-                        "或将 config.toml 中 [asr] realtime_provider 改为 \"xunfei\"。"
+                        "也可以在设置中心配置 Qwen Realtime 作为首选引擎。"
                     )
                 elif 'microphone' in err_str.lower() or '麦克风' in err_str:
                     error_hint = "无法访问麦克风，请检查麦克风权限"
-                else:
-                    # 尝试回退到讯飞引擎
-                    if self._try_fallback_to_xunfei():
-                        _fallback_succeeded = True
-                        return
                 self._handle_record_error(error_hint)
             except Exception as e:
+                startup_feedback_done.set()
+                if self._interrupt_requested:
+                    if self._overlay:
+                        self._overlay.dismiss()
+                    self._state_ctrl.set_state("ready")
+                    return
                 logger.error("流式录音启动失败: %s", e)
                 error_hint = "录音启动失败，请重试"
                 err_str = str(e).lower()
@@ -707,80 +789,19 @@ class SpokenApp:
                 elif 'permission' in err_str or '权限' in err_str:
                     error_hint = "权限不足，请以管理员身份运行"
                 else:
-                    # Windows 引擎各类超时/异常 → 尝试回退到讯飞
-                    if self._try_fallback_to_xunfei():
-                        _fallback_succeeded = True
-                        return
-                    error_hint = "录音启动失败，建议切换到讯飞引擎"
+                    error_hint = "录音启动失败，请在设置中心运行诊断"
                 self._handle_record_error(error_hint)
             finally:
+                startup_feedback_done.set()
+                self._asr_start_done.set()
                 # 确保任何异常路径下 Pipeline 都被释放，避免 is_processing 死锁
-                # 但若回退成功并已重新启动，则不要释放
-                if not _fallback_succeeded and self._pipeline and self._pipeline.is_processing:
+                if not started and self._pipeline and self._pipeline.is_processing:
                     try:
                         self._pipeline.finish()
                     except Exception as ex:
                         logger.warning("_start_asr_async finally 中释放 Pipeline 失败: %s", ex)
 
         threading.Thread(target=_start_asr_async, daemon=True, name="asr-start").start()
-
-    def _try_fallback_to_xunfei(self) -> bool:
-        """Windows ASR 启动失败时，尝试运行时回退到讯飞引擎。
-
-        Returns:
-            True 表示已成功切换到讯飞引擎并重新启动了录音；
-            False 表示回退失败。
-        """
-        from .asr.factory import load_xunfei_engine
-
-        # 已经是讯飞引擎，不再回退
-        if self._asr_engine and type(self._asr_engine).__name__ == "XunfeiRealtimeEngine":
-            return False
-
-        asr_cfg = self._settings.get_section("asr")
-        logger.warning("Windows ASR 失败，尝试运行时回退到讯飞引擎...")
-
-        # 停止旧引擎（如果还在运行）
-        if self._asr_engine:
-            try:
-                self._asr_engine.stop()
-            except Exception:
-                pass
-            try:
-                self._asr_engine.unload()
-            except Exception:
-                pass
-
-        # 创建并加载讯飞引擎
-        new_engine = load_xunfei_engine(
-            asr_cfg,
-            on_partial_text=self._on_partial_text,
-            on_final_text=self._on_final_text_callback,
-        )
-        if new_engine is None:
-            logger.error("回退到讯飞引擎失败: 引擎创建或加载失败")
-            self._asr_engine = None
-            return False
-
-        # 替换引擎
-        self._asr_engine = new_engine
-        logger.info("[回退] 已切换到讯飞引擎，重新启动录音...")
-
-        # 更新 pipeline 中的 ASR 引擎引用
-        if self._pipeline:
-            self._pipeline.asr_engine = new_engine
-
-        # 重新启动录音
-        try:
-            self._asr_engine.start()
-            self._state_ctrl.set_state("recognizing")
-            if self._overlay:
-                self._overlay.set_state("recognizing")
-            logger.info("【流式录音开始（讯飞引擎）】等待用户说话...")
-            return True
-        except Exception as start_err:
-            logger.error("讯飞引擎启动也失败: %s", start_err)
-            return False
 
     def _handle_record_error(self, error_hint: str) -> None:
         """统一处理录音启动失败的错误流程：更新状态、显示浮窗、释放资源。"""
@@ -806,17 +827,36 @@ class SpokenApp:
         # 同步模式到 Pipeline
         if self._pipeline:
             self._pipeline.current_mode = self._state_ctrl.mode_str
+        # 立即反馈按键已经生效。此时 AI 尚未开始，准确状态是等待 ASR
+        # 返回最后一段稳定文本，避免界面继续显示“识别中”而像是卡住。
+        if self._overlay:
+            self._overlay.set_state("finalizing", text="正在获取最终识别结果...")
+
+        pipeline_timeout_sec = 120  # 流水线最大执行时间（秒）
 
         def _run_pipeline():
             """在后台线程中执行流水线，带超时保护。"""
-            pipeline_timeout_sec = 120  # 流水线最大执行时间（秒）
             try:
+                # 第二次录音热键可能发生在云端 ASR 仍在连接时。等待启动线程
+                # 完成后再 stop，避免 start/stop 交叉导致会话继续录音。
+                if not self._asr_start_done.wait(timeout=12.0):
+                    raise TimeoutError("等待语音引擎启动完成超时")
+
                 # 如果 Esc 已经按下，直接跳过执行，避免与 _on_interrupt 竞争
                 if self._interrupt_requested:
                     logger.info("检测到 Esc 中断，跳过流水线执行")
                     if self._pipeline:
                         self._pipeline.finish()
                     self._state_ctrl.set_state("ready")
+                    if self._overlay:
+                        self._overlay.dismiss()
+                    return
+
+                if not self._asr_service or not self._asr_service.is_recording:
+                    logger.info("语音引擎未处于录音状态，跳过停止和处理")
+                    self._state_ctrl.set_state("ready")
+                    if self._overlay:
+                        self._overlay.dismiss()
                     return
 
                 self._pipeline.run_realtime()
@@ -861,21 +901,21 @@ class SpokenApp:
             except Exception:
                 pass
         if self._overlay:
-            self._overlay.set_mode(new_mode)
+            self._overlay.set_mode(self._mode_label(new_mode))
             if not (self._pipeline and self._pipeline.is_processing):
                 mode_label = {
-                    "A": "直出",
-                    "B": "润色",
-                    "C": "Prompt",
-                    "D": "翻译",
-                    "E": "摘要",
-                    "F": "结构化",
+                    "A": "原声直出",
+                    "B": "日常聊天",
+                    "C": "工作沟通",
+                    "D": "AI 指令",
+                    "E": "文档写作",
+                    "F": "英文翻译",
                 }.get(new_mode, new_mode)
                 suffix = ""
                 if new_mode in ("B", "C", "D", "E", "F") and not self._ai_processor:
                     suffix = "；AI 未启用，将直出原文"
                 self._overlay.show()
-                self._overlay.set_mode(new_mode)
+                self._overlay.set_mode(self._mode_label(new_mode))
                 self._overlay.set_state("notice", text=f"已切换到 {new_mode} 模式（{mode_label}）{suffix}")
 
     def _on_interrupt(self) -> None:
@@ -885,10 +925,19 @@ class SpokenApp:
         """
         logger.info("Esc 中断触发")
 
-        # 0. 如果当前不在录音/处理中，忽略 Esc 键，避免空闲时弹出浮窗
+        # Esc 的第一优先级是立即撤掉视觉反馈；后台清理随后进行。
+        if self._overlay:
+            try:
+                self._overlay.dismiss()
+            except Exception:
+                pass
+
+        # 0. 空闲时也重置 toggle，确保任何残留状态不会影响下一次 Alt+A。
         current_state = self._state_ctrl.state.value if self._state_ctrl else "ready"
         if current_state == "ready" and not (self._pipeline and self._pipeline.is_processing):
-            logger.debug("Esc 忽略：当前处于就绪状态，无正在进行的操作")
+            if self._toggle_hotkey:
+                self._toggle_hotkey.reset()
+            logger.debug("Esc：当前空闲，已确保浮窗隐藏并重置热键")
             return
 
         # 1. 设置中断标志——由正在运行的流程自行检查并退出
@@ -898,11 +947,11 @@ class SpokenApp:
         if self._ai_processor:
             self._ai_processor.interrupt()
 
-        # 3. 如果 ASR 引擎正在录音，主动停止（让 run_realtime 中的 stop() 尽快返回）
-        if self._asr_engine and getattr(self._asr_engine, 'is_recording', False):
-            logger.info("Esc 中断：ASR 引擎正在录音，主动停止")
+        # 3. 无论 ASR 正在连接还是已经录音，都发出取消信号。
+        if self._asr_service:
+            logger.info("Esc 中断：取消 ASR 连接/录音")
             try:
-                self._asr_engine.stop()
+                self._asr_service.cancel()
             except Exception as e:
                 logger.debug("Esc 停止 ASR 引擎异常（不影响中断流程）: %s", e)
 
@@ -919,14 +968,7 @@ class SpokenApp:
         if self._pipeline and self._pipeline.is_processing:
             self._pipeline.finish()
 
-        # 6. 在浮窗显示取消提示
-        if self._overlay:
-            try:
-                self._overlay.set_state("notice", text="已取消")
-            except Exception:
-                pass
-
-        # 7. 回到就绪状态
+        # 6. 回到就绪状态；取消不显示额外提示。
         self._state_ctrl.set_state("ready")
         logger.info("Esc 中断信号已发出，等待后台流程自行清理")
 
@@ -934,66 +976,14 @@ class SpokenApp:
         """托盘菜单模式切换回调，委托 StateController。"""
         self._state_ctrl.set_mode(mode)
 
+    def _mode_label(self, mode: str) -> str:
+        name = self._settings.get("modes", mode, "name", default="") if self._settings else ""
+        return f"{mode} · {name}" if name else mode
+
     def _on_engine_change(self, engine: str) -> None:
-        """托盘菜单引擎切换回调。
-
-        安全地停止当前引擎，重新加载新引擎，并更新 Pipeline。
-        """
-        logger.info("用户通过托盘切换 ASR 引擎: %s", engine)
-
-        # 1. 保存当前处理状态（如果正在处理则先停止）
-        was_processing = False
-        if self._pipeline and self._pipeline.is_processing:
-            was_processing = True
-            try:
-                self._pipeline.finish()
-            except Exception as e:
-                logger.warning("切换引擎前释放流水线失败: %s", e)
-
-        # 2. 安全卸载当前引擎
-        if self._asr_engine:
-            try:
-                self._asr_engine.stop()
-            except Exception:
-                pass
-            try:
-                self._asr_engine.unload()
-            except Exception:
-                pass
-            self._asr_engine = None
-
-        # 3. 重新加载配置，确保获取最新的用户配置（如刚更新的 meituan 凭证）
-        if self._settings:
-            try:
-                from .config.settings import Settings
-                self._settings = Settings.load(self._settings._user_config_path)
-                logger.debug("配置已重新加载: %s", self._settings._user_config_path)
-            except Exception as e:
-                logger.warning("重新加载配置失败，继续使用当前配置: %s", e)
-            self._settings._config["asr"] = self._settings._config.get("asr", {})
-            self._settings._config["asr"]["realtime_provider"] = engine
-
-        # 4. 重新加载新引擎
-        try:
-            self._setup_asr()
-        except Exception as e:
-            logger.error("切换引擎失败: %s", e)
-            if self._tray_icon:
-                self._tray_icon.notify_error(f"引擎切换失败: {e}")
-            return
-
-        # 5. 根据实际加载的引擎同步配置和托盘状态（处理降级场景）
-        actual_provider = self._sync_actual_engine_to_config(requested=engine)
-
-        # 6. 更新 Pipeline 中的引擎引用
-        if self._pipeline:
-            self._pipeline.asr_engine = self._asr_engine
-
-        # 7. 如果之前正在处理，提示用户可继续
-        if was_processing and self._asr_engine:
-            logger.info("引擎切换完成，可继续录音")
-
-        logger.info("ASR 引擎切换完成: %s", actual_provider)
+        """Deprecated tray hook; provider changes now go through SettingsService."""
+        logger.info("请通过设置中心切换 ASR 引擎: %s", engine)
+        self._on_open_settings()
 
     def _on_pause_resume(self, paused: bool) -> None:
         """托盘菜单暂停/恢复回调。"""
@@ -1055,12 +1045,8 @@ class SpokenApp:
 
         # ── 后台线程：应用事件循环（热键、退出） ──
         def _app_loop():
-            record_combo = self._settings.get("hotkey", "toggle_record", default="alt+r") if self._settings else "alt+r"
-            record_mode = str(self._settings.get("hotkey", "record_mode", default="toggle") if self._settings else "toggle").strip().lower()
-            if record_mode in ("push_to_talk", "push", "hold", "ptt"):
-                logger.info("Spoken 运行中: 按住 %s 说话，松开停止并注入", record_combo)
-            else:
-                logger.info("Spoken 运行中: 按 %s 开始/停止录音", record_combo)
+            combo = self._settings.get("hotkey", "toggle_record", default="alt+a") if self._settings else "alt+a"
+            logger.info("Spoken 运行中: %s 开始/停止并处理，Esc 随时取消", combo)
 
             try:
                 while not self._quit_event.is_set():
@@ -1135,9 +1121,9 @@ class SpokenApp:
                 logger.error("停止录音失败: %s", e)
 
         # 卸载 ASR 模型（释放内存）
-        if self._asr_engine and self._asr_engine.is_loaded:
+        if self._asr_service:
             try:
-                self._asr_engine.unload()
+                self._asr_service.unload()
             except Exception as e:
                 logger.error("卸载 ASR 模型失败: %s", e)
 
@@ -1149,11 +1135,11 @@ class SpokenApp:
                 logger.error("停止托盘图标失败: %s", e)
 
         # 销毁识别浮窗
-        if self._overlay:
+        if self._ui_host:
             try:
-                self._overlay.destroy()
+                self._ui_host.destroy()
             except Exception as e:
-                logger.debug("销毁浮窗失败（忽略）: %s", e)
+                logger.debug("销毁 UIHost 失败（忽略）: %s", e)
 
         logger.info("Spoken 已退出，再见 👋")
 
@@ -1184,8 +1170,9 @@ class _TrayAdapter:
 class _OverlayAdapter:
     """将 OverlayWindow 适配为 StateObserver（仅关心状态变更）。"""
 
-    def __init__(self, overlay) -> None:
+    def __init__(self, overlay, settings=None) -> None:
         self._overlay = overlay
+        self._settings = settings
 
     def on_state_change(self, state: str) -> None:
         # 浮窗状态由 Pipeline 内部直接控制（更精细），此处不做额外操作
@@ -1193,7 +1180,8 @@ class _OverlayAdapter:
 
     def on_mode_change(self, mode: str) -> None:
         try:
-            self._overlay.set_mode(mode)
+            name = self._settings.get("modes", mode, "name", default="") if self._settings else ""
+            self._overlay.set_mode(f"{mode} · {name}" if name else mode)
         except Exception as e:
             logger.debug("OverlayAdapter 模式通知失败: %s", e)
 
@@ -1211,7 +1199,7 @@ def _parse_args() -> argparse.Namespace:
         epilog="""
 示例：
   python -m spoken                          使用默认配置启动
-  python -m spoken --mode B                 以润色模式启动
+  python -m spoken --mode B                 以日常聊天模式启动
   python -m spoken --log-level DEBUG        调试模式
   python -m spoken --config C:\\my.toml     使用自定义配置文件
         """,
@@ -1228,7 +1216,7 @@ def _parse_args() -> argparse.Namespace:
         choices=["A", "B", "C", "D", "E", "F"],
         default=None,
         metavar="MODE",
-        help="覆盖默认模式：A=直接注入 B=润色优化 C=转Prompt D=翻译英文 E=摘要总结 F=结构化纪要",
+        help="覆盖默认模式：A=原声直出 B=日常聊天 C=工作沟通 D=AI指令 E=文档写作 F=英文翻译",
     )
     parser.add_argument(
         "--log-level",

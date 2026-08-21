@@ -20,7 +20,6 @@ AI 处理器 — 策略调度器。
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from typing import Callable, Dict, Optional
 
@@ -36,14 +35,14 @@ class AIProcessor:
     兼容 v1 接口，内部使用策略模式实现。
     """
 
-    ENV_API_KEY = "SPOKEN_AI_API_KEY"
-
     def __init__(
         self,
         base_url: str = "https://api.openai.com/v1",
         api_key: str = "",
         model: str = "gpt-4o-mini",
         timeout_sec: float = 10.0,
+        stream: bool = True,
+        enable_thinking: Optional[bool] = None,
         custom_prompt_b: str = "",
         custom_prompt_c: str = "",
         custom_prompt_d: str = "",
@@ -55,6 +54,8 @@ class AIProcessor:
         self._api_key = self._resolve_api_key(api_key)
         self._model = model
         self._timeout_sec = timeout_sec
+        self._stream = bool(stream)
+        self._enable_thinking = enable_thinking
         self._mode_timeouts: dict[str, float] = {}
         self._custom_prompts = {
             "B": custom_prompt_b,
@@ -190,6 +191,8 @@ class AIProcessor:
                 api_key=self._api_key,
                 model=self._model,
                 timeout_sec=self._timeout_sec,
+                stream=self._stream,
+                enable_thinking=self._enable_thinking,
             )
         return self._client
 
@@ -198,18 +201,12 @@ class AIProcessor:
 
     @classmethod
     def _detect_key_source(cls, config_key: str) -> str:
-        env_key = os.environ.get(cls.ENV_API_KEY, "")
-        if env_key:
-            return "environment"
         if config_key:
             return "config"
         return "missing"
 
     @classmethod
     def _resolve_api_key(cls, config_key: str) -> str:
-        env_key = os.environ.get(cls.ENV_API_KEY, "")
-        if env_key:
-            return env_key
         return config_key
 
     @classmethod
@@ -253,6 +250,8 @@ class AIProcessor:
             api_key=resolved_key,
             model=str(config.get("model", "gpt-4o-mini")),
             timeout_sec=float(config.get("timeout_sec", 10.0)),
+            stream=bool(config.get("stream", True)),
+            enable_thinking=bool(config.get("enable_thinking", False)) if "enable_thinking" in config else None,
             custom_prompt_b=custom_b,
             custom_prompt_c=custom_c,
             custom_prompt_d=custom_d,

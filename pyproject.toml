@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spoken-input"
+version = "4.0.0"
+description = "Windows global speech input with Windows Speech and Qwen Realtime"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+  "PyAudio>=0.2.14",
+  "keyboard>=0.13.5",
+  "pystray>=0.19.5",
+  "Pillow>=10.0.0",
+  "pywin32>=306",
+  "pyperclip>=1.8.2",
+  "openai>=1.30.0",
+  "websockets>=12.0,<16",
+  "tomli-w>=1.0.0",
+  "pywebview>=5.0",
+  "winsdk>=1.0.0b10",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.4", "pyinstaller>=6.5"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+pythonpath = [".."]
+
+[tool.setuptools]
+packages = ["spoken", "spoken.ai", "spoken.asr", "spoken.audio", "spoken.config", "spoken.core", "spoken.hotkey", "spoken.injector", "spoken.overlay", "spoken.tray", "spoken.ui", "spoken.utils"]
+include-package-data = true
+
+[tool.setuptools.package-dir]
+spoken = "."
+"spoken.ai" = "ai"
+"spoken.asr" = "asr"
+"spoken.audio" = "audio"
+"spoken.config" = "config"
+"spoken.core" = "core"
+"spoken.hotkey" = "hotkey"
+"spoken.injector" = "injector"
+"spoken.overlay" = "overlay"
+"spoken.tray" = "tray"
+"spoken.ui" = "ui"
+"spoken.utils" = "utils"
+
+[tool.setuptools.package-data]
+"spoken.config" = ["defaults.toml"]
+"spoken.ui" = ["*.html", "*.css", "*.js"]

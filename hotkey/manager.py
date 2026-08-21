@@ -11,6 +11,7 @@ spoken/hotkey/manager.py
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 from typing import Callable, Dict, Optional, Set
@@ -19,6 +20,127 @@ logger = logging.getLogger(__name__)
 
 # 回调类型别名
 HotkeyCallback = Callable[[], None]
+
+_MODIFIER_ORDER = ("ctrl", "alt", "shift", "win")
+_MODIFIER_ALIASES = {
+    "control": "ctrl", "ctl": "ctrl", "option": "alt",
+    "windows": "win", "super": "win", "cmd": "win",
+}
+_RESERVED_COMBOS = {
+    "alt+tab", "alt+f4", "alt+esc", "ctrl+alt+delete",
+    "ctrl+shift+esc", "win+l", "win+d", "win+tab", "win+space",
+}
+
+
+def normalize_record_hotkey(combo: str) -> str:
+    """Validate and canonicalize a user-editable toggle hotkey."""
+    text = str(combo or "").strip().lower().replace(" ", "")
+    text = text.translate(str.maketrans({"＋": "+"}))
+    if not text:
+        raise ValueError("录音热键不能为空")
+    raw_parts = text.split("+")
+    if any(not part for part in raw_parts):
+        raise ValueError("录音热键格式无效，请使用 Alt+A 这样的格式")
+    parts = [_MODIFIER_ALIASES.get(part, part) for part in raw_parts]
+    if len(parts) != len(set(parts)):
+        raise ValueError("录音热键包含重复按键")
+    modifiers = [part for part in _MODIFIER_ORDER if part in parts]
+    main_keys = [part for part in parts if part not in _MODIFIER_ORDER]
+    if len(main_keys) != 1:
+        raise ValueError("录音热键必须包含且只包含一个主按键")
+    main_key = main_keys[0]
+    if main_key == "escape":
+        main_key = "esc"
+    normalized = "+".join([*modifiers, main_key])
+    if main_key == "esc":
+        raise ValueError("Esc 已固定用于取消，不能同时作为录音热键")
+    if normalized in _RESERVED_COMBOS:
+        raise ValueError(f"{normalized} 是 Windows 系统快捷键，请换一个组合")
+    if not modifiers and not (
+        main_key.startswith("f") and main_key[1:].isdigit()
+        and 1 <= int(main_key[1:]) <= 24
+    ):
+        raise ValueError("单键快捷键仅支持 F1–F24；普通按键请至少搭配 Ctrl、Alt、Shift 或 Win")
+    try:
+        import keyboard
+        keyboard.parse_hotkey(normalized)
+    except Exception as exc:
+        raise ValueError(f"无法识别快捷键 {normalized}") from exc
+    if sys.platform == "win32":
+        _native_hotkey_parts(normalized)
+    return normalized
+
+
+def _native_hotkey_parts(combo: str) -> tuple[int, int]:
+    """Convert a validated combo to Win32 RegisterHotKey modifiers/VK."""
+    parts = str(combo).lower().replace(" ", "").split("+")
+    modifier_bits = {"alt": 0x0001, "ctrl": 0x0002, "shift": 0x0004, "win": 0x0008}
+    modifiers = 0x4000  # MOD_NOREPEAT
+    main = ""
+    for part in parts:
+        part = _MODIFIER_ALIASES.get(part, part)
+        if part in modifier_bits:
+            modifiers |= modifier_bits[part]
+        else:
+            if main:
+                raise ValueError("快捷键只能包含一个主按键")
+            main = "esc" if part == "escape" else part
+    special = {
+        "esc": 0x1B, "tab": 0x09, "space": 0x20, "enter": 0x0D,
+        "backspace": 0x08, "delete": 0x2E, "insert": 0x2D,
+        "home": 0x24, "end": 0x23, "page up": 0x21, "page down": 0x22,
+        "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+    }
+    if len(main) == 1 and main.isalnum():
+        vk = ord(main.upper())
+    elif main.startswith("f") and main[1:].isdigit() and 1 <= int(main[1:]) <= 24:
+        vk = 0x70 + int(main[1:]) - 1
+    else:
+        vk = special.get(main, 0)
+    if not vk:
+        raise ValueError(f"Windows 原生热键暂不支持按键 {main!r}")
+    return modifiers, vk
+
+
+class _NativeHotkeyMatcher:
+    """Pure state machine used by the Win32 low-level keyboard hook."""
+
+    _MODIFIER_VKS = {
+        0x10: 0x0004, 0xA0: 0x0004, 0xA1: 0x0004,  # Shift
+        0x11: 0x0002, 0xA2: 0x0002, 0xA3: 0x0002,  # Ctrl
+        0x12: 0x0001, 0xA4: 0x0001, 0xA5: 0x0001,  # Alt
+        0x5B: 0x0008, 0x5C: 0x0008,                # Win
+    }
+
+    def __init__(self, specs: list[tuple[int, int]]) -> None:
+        self._specs = specs
+        self._pressed_vks: set[int] = set()
+        self._down_hotkeys: set[int] = set()
+
+    def feed(self, vk: int, is_down: bool, *, alt_down: bool = False) -> list[int]:
+        """Consume one key transition and return newly matched spec indexes."""
+        if is_down:
+            self._pressed_vks.add(vk)
+            active_modifiers = 0
+            for pressed_vk in self._pressed_vks:
+                active_modifiers |= self._MODIFIER_VKS.get(pressed_vk, 0)
+            if alt_down:
+                active_modifiers |= 0x0001
+
+            matched: list[int] = []
+            for index, (required_modifiers, main_vk) in enumerate(self._specs):
+                if main_vk != vk or required_modifiers != active_modifiers:
+                    continue
+                if index not in self._down_hotkeys:
+                    self._down_hotkeys.add(index)
+                    matched.append(index)
+            return matched
+
+        self._pressed_vks.discard(vk)
+        for index, (_, main_vk) in enumerate(self._specs):
+            if main_vk == vk:
+                self._down_hotkeys.discard(index)
+        return []
 
 
 class HotkeyManager:
@@ -51,6 +173,10 @@ class HotkeyManager:
         self._lock = threading.Lock()
         self._health_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        self._native_thread: Optional[threading.Thread] = None
+        self._native_thread_id = 0
+        self._native_ready = threading.Event()
+        self._native_error = ""
 
     def register(self, combo: str, callback: HotkeyCallback) -> None:
         """注册一个全局热键（press 触发，适合 toggle 类热键）。
@@ -88,6 +214,10 @@ class HotkeyManager:
 
     def start(self) -> None:
         """开始监听所有已注册的热键。"""
+        if sys.platform == "win32" and not self._raw_hooks:
+            self._start_native_windows()
+            logger.info("Windows 原生低层热键监听已启动，共监听 %d 个热键", len(self._hotkeys))
+            return
         try:
             import keyboard as _kb
             self._kb = _kb
@@ -106,10 +236,19 @@ class HotkeyManager:
                 return
             self._running = True
             self._stop_event.clear()
-            for combo, callback in self._hotkeys.items():
-                self._bind(combo, callback)
-            for hook_fn in self._raw_hooks:
-                self._kb.hook(hook_fn, suppress=False)
+            try:
+                for combo, callback in self._hotkeys.items():
+                    self._bind(combo, callback)
+                for hook_fn in self._raw_hooks:
+                    self._kb.hook(hook_fn, suppress=False)
+            except Exception:
+                try:
+                    self._kb.unhook_all()
+                except Exception:
+                    pass
+                self._hooks.clear()
+                self._running = False
+                raise
 
         # 启动钩子健康检查线程
         self._health_thread = threading.Thread(
@@ -128,6 +267,20 @@ class HotkeyManager:
     def stop(self) -> None:
         """停止监听并解除所有热键注册。"""
         self._stop_event.set()
+        if self._native_thread is not None:
+            try:
+                import ctypes
+                if self._native_thread_id:
+                    ctypes.windll.user32.PostThreadMessageW(self._native_thread_id, 0x0012, 0, 0)
+            except Exception as exc:
+                logger.debug("停止 Windows 原生热键消息泵失败: %s", exc)
+            if self._native_thread is not threading.current_thread():
+                self._native_thread.join(timeout=3.0)
+            self._native_thread = None
+            self._native_thread_id = 0
+            self._running = False
+            logger.info("Windows 原生热键监听已停止")
+            return
         with self._lock:
             if not self._running:
                 return
@@ -138,6 +291,116 @@ class HotkeyManager:
             self._hooks.clear()
             self._running = False
         logger.info("热键监听已停止")
+
+    def _start_native_windows(self) -> None:
+        """Install a non-suppressing WH_KEYBOARD_LL hook on a message-pump thread."""
+        if self._running:
+            return
+        self._native_ready.clear()
+        self._native_error = ""
+        callbacks = list(self._hotkeys.items())
+
+        def _message_loop() -> None:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            self._native_thread_id = int(kernel32.GetCurrentThreadId())
+            # Ensure PostThreadMessage(WM_QUIT) can reliably stop this thread.
+            bootstrap_msg = wintypes.MSG()
+            user32.PeekMessageW(ctypes.byref(bootstrap_msg), None, 0, 0, 0x0000)
+            keyboard_hook = None
+            hook_proc = None
+            registered: list[int] = []
+            try:
+                specs: list[tuple[int, int]] = []
+                for index, (combo, callback) in enumerate(callbacks):
+                    if combo.lower() in {"esc", "escape"}:
+                        specs.append((0, 0x1B))
+                        continue
+                    modifiers, vk = _native_hotkey_parts(combo)
+                    # Keep RegisterHotKey only to reserve the combination and
+                    # detect conflicts. WM_HOTKEY delivery is unreliable on
+                    # this machine; the low-level hook performs dispatch.
+                    hotkey_id = 0xB000 + index
+                    if not user32.RegisterHotKey(None, hotkey_id, modifiers, vk):
+                        raise RuntimeError(f"快捷键 {combo} 已被 Windows 或其他程序占用")
+                    registered.append(hotkey_id)
+                    specs.append((modifiers & 0x000F, vk))
+
+                class KBDLLHOOKSTRUCT(ctypes.Structure):
+                    _fields_ = [
+                        ("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD),
+                        ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
+                        ("dwExtraInfo", ctypes.c_void_p),
+                    ]
+
+                matcher = _NativeHotkeyMatcher(specs)
+                HOOKPROC = ctypes.WINFUNCTYPE(
+                    ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
+                )
+                user32.SetWindowsHookExW.argtypes = [
+                    ctypes.c_int, HOOKPROC, ctypes.c_void_p, wintypes.DWORD,
+                ]
+                user32.SetWindowsHookExW.restype = ctypes.c_void_p
+                user32.CallNextHookEx.argtypes = [
+                    ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM,
+                ]
+                user32.CallNextHookEx.restype = ctypes.c_ssize_t
+                user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+
+                @HOOKPROC
+                def _keyboard_proc(code, wparam, lparam):
+                    if code >= 0:
+                        info = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                        message = int(wparam)
+                        if message in (0x0100, 0x0104, 0x0101, 0x0105):
+                            matched = matcher.feed(
+                                int(info.vkCode),
+                                message in (0x0100, 0x0104),
+                                alt_down=bool(int(info.flags) & 0x20),
+                            )
+                            for index in matched:
+                                threading.Thread(
+                                    target=callbacks[index][1],
+                                    daemon=True,
+                                    name=f"hotkey-{index}",
+                                ).start()
+                    return user32.CallNextHookEx(None, code, wparam, lparam)
+
+                hook_proc = _keyboard_proc
+                keyboard_hook = user32.SetWindowsHookExW(13, hook_proc, None, 0)
+                if not keyboard_hook:
+                    raise RuntimeError("Windows 低层键盘监听注册失败")
+                self._running = True
+                self._native_ready.set()
+                msg = wintypes.MSG()
+                while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    user32.TranslateMessage(ctypes.byref(msg))
+                    user32.DispatchMessageW(ctypes.byref(msg))
+            except Exception as exc:
+                self._native_error = str(exc)
+                self._native_ready.set()
+            finally:
+                if keyboard_hook:
+                    user32.UnhookWindowsHookEx(keyboard_hook)
+                for hotkey_id in registered:
+                    user32.UnregisterHotKey(None, hotkey_id)
+                self._running = False
+
+        self._native_thread = threading.Thread(
+            target=_message_loop,
+            daemon=True,
+            name="win32-hotkey-pump",
+        )
+        self._native_thread.start()
+        if not self._native_ready.wait(timeout=3.0):
+            self.stop()
+            raise RuntimeError("Windows 热键消息泵启动超时")
+        if self._native_error:
+            self.stop()
+            raise RuntimeError(self._native_error)
 
     def _health_check_loop(self) -> None:
         """定期检查 keyboard 库的钩子线程是否仍在工作，失效时自动重注册。
@@ -220,6 +483,7 @@ class HotkeyManager:
             self._hooks.append(hook)
         except Exception as e:
             logger.error("绑定热键 %s 失败: %s", combo, e)
+            raise RuntimeError(f"快捷键 {combo} 注册失败，可能与其他程序冲突") from e
 
     @property
     def is_running(self) -> bool:

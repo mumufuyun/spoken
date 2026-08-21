@@ -14,7 +14,7 @@ class TestStateController:
         """初始状态应为 READY，模式为指定值。"""
         ctrl = StateController(initial_mode="B")
         assert ctrl.state == AppState.READY
-        assert ctrl.mode == WorkMode.POLISH
+        assert ctrl.mode == WorkMode.CHAT
         assert ctrl.mode_str == "B"
 
     def test_initial_mode_default(self):
@@ -135,11 +135,11 @@ class TestWorkMode:
     def test_all_modes_exist(self):
         """所有预期模式应存在。"""
         assert WorkMode.DIRECT.value == "A"
-        assert WorkMode.POLISH.value == "B"
-        assert WorkMode.TO_PROMPT.value == "C"
-        assert WorkMode.TRANSLATE.value == "D"
-        assert WorkMode.MEETING_MINUTES.value == "E"
-        assert WorkMode.STRUCTURED.value == "F"
+        assert WorkMode.CHAT.value == "B"
+        assert WorkMode.WORK_COMMUNICATION.value == "C"
+        assert WorkMode.AI_INSTRUCTION.value == "D"
+        assert WorkMode.DOCUMENT_WRITING.value == "E"
+        assert WorkMode.TRANSLATE_ENGLISH.value == "F"
 
     def test_mode_names(self):
         """模式名称映射应完整。"""

@@ -3,7 +3,7 @@ spoken/pipeline.py
 语音处理流水线 — 从 SpokenApp 中提取的核心业务逻辑。
 
 职责：
-  - 录音停止后的完整流水线：ASR → AI 润色 → CoT 过滤 → 文本注入
+  - 录音停止后的完整流水线：ASR → AI 场景处理 → CoT 过滤 → 文本注入
   - 流式（realtime）识别路径
   - 处理状态的回调通知（通过 StateController）
 
@@ -16,6 +16,8 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
+import uuid
 from typing import Callable, Optional, Protocol
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,8 @@ class ASRProvider(Protocol):
     def start(self) -> None: ...
 
     def stop(self) -> str: ...
+
+    def prewarm(self) -> None: ...
 
     def transcribe(self, audio_bytes: bytes, language: Optional[str] = None) -> str: ...
 
@@ -143,11 +147,18 @@ class Pipeline:
         # 处理锁（防止并发）
         self._processing_lock = threading.Lock()
         self._is_processing = False
+        self._last_timings: dict[str, int | str] = {}
 
     @property
     def is_processing(self) -> bool:
         """当前是否有流水线在运行。"""
         return self._is_processing
+
+    @property
+    def last_timings(self) -> dict[str, int | str]:
+        """最近一次流水线的脱敏阶段耗时快照。"""
+        with self._processing_lock:
+            return dict(self._last_timings)
 
     @property
     def current_mode(self) -> str:
@@ -280,19 +291,25 @@ class Pipeline:
         return False
 
     def run_realtime(self) -> None:
-        """流式识别流水线：停止流式录音 → 等待最终文字 → AI 润色 → 注入。"""
-
+        """流式识别流水线：停止流式录音 → 等待最终文字 → AI 场景处理 → 注入。"""
+        trace_id = uuid.uuid4().hex[:8]
+        started_at = time.monotonic()
+        timings: dict[str, int | str] = {"trace_id": trace_id}
+        should_prewarm = False
         try:
             # ── 1. 停止流式录音，等待最终识别结果 ─────────────────
             self._notify_state("recognizing")
-            self._overlay_set_state("recognizing")
+            self._overlay_set_state("finalizing", "正在获取最终识别结果...")
 
+            asr_stop_started = time.monotonic()
             raw_text = self._asr_engine.stop()
+            timings["asr_stop_ms"] = self._elapsed_ms(asr_stop_started)
+            should_prewarm = True
 
             # 检查是否被 Esc 中断（用户主动取消）
             if self._is_interrupted():
                 logger.info("流水线被 Esc 中断，跳过后续处理")
-                self._overlay_notice_then_dismiss("已取消", delay_sec=1.0)
+                self._overlay_dismiss()
                 self._notify_state("ready")
                 return
 
@@ -310,14 +327,32 @@ class Pipeline:
                 self._notify_state("ready")
                 return
 
-            logger.info("流式 ASR 识别结果: %s", raw_text[:60])
+            logger.info("流式 ASR 识别完成: chars=%d", len(raw_text))
 
-            # ── 2. AI 润色 + 注入 ─────────────────────────────────
-            self._run_ai_and_inject(raw_text)
+            # ── 2. AI 场景处理 + 注入 ─────────────────────────────
+            self._run_ai_and_inject(raw_text, timings=timings)
 
         except Exception as e:
             self._handle_pipeline_error(e, "流式")
         finally:
+            timings["total_ms"] = self._elapsed_ms(started_at)
+            with self._processing_lock:
+                self._last_timings = dict(timings)
+            logger.info(
+                "pipeline latency trace=%s asr_stop_ms=%s ai_first_token_ms=%s "
+                "ai_total_ms=%s inject_ms=%s total_ms=%s",
+                trace_id,
+                timings.get("asr_stop_ms", "-"),
+                timings.get("ai_first_token_ms", "-"),
+                timings.get("ai_total_ms", "-"),
+                timings.get("inject_ms", "-"),
+                timings["total_ms"],
+            )
+            if should_prewarm:
+                try:
+                    self._asr_engine.prewarm()
+                except Exception:
+                    logger.warning("ASR 后台预热启动失败", exc_info=True)
             self.finish()
 
 
@@ -325,8 +360,18 @@ class Pipeline:
     # 核心子流程
     # ──────────────────────────────────────────────────────────────────
 
-    def _run_ai_and_inject(self, raw_text: str) -> None:
-        """AI 润色（可选）-> CoT 过滤 -> 文本注入。"""
+    @staticmethod
+    def _elapsed_ms(started_at: float) -> int:
+        return max(0, round((time.monotonic() - started_at) * 1000))
+
+    def _run_ai_and_inject(
+        self,
+        raw_text: str,
+        *,
+        timings: Optional[dict[str, int | str]] = None,
+    ) -> None:
+        """AI 场景处理（可选）-> CoT 过滤 -> 文本注入。"""
+        timings = timings if timings is not None else {}
         # ── 先显示识别结果，让用户立刻看到 ASR 输出 ────────────────
         if self._overlay:
             self._overlay.update_text(raw_text)
@@ -340,19 +385,62 @@ class Pipeline:
             self._notify_state("ai_processing")
             self._overlay_set_state("ai_processing", raw_text)
 
-            # 流式回调：仅内部收集结果，不刷新浮窗
-            # （浮窗保持显示原始识别文字，避免 AI 中间结果闪烁）
-            def _on_ai_chunk(partial_text: str) -> None:
-                pass
+            # 流式回调仅更新浮窗，不做任何文本注入。80 ms 节流既能让
+            # 用户尽快看到首字，也避免高频 WebView 调用挤占 UI 队列。
+            ai_started = time.monotonic()
+            stream_lock = threading.Lock()
+            last_overlay_update = 0.0
+            first_token_seen = False
+            stream_active = True
 
-            result = self._ai_processor.process(raw_text, mode=self._current_mode, on_chunk=_on_ai_chunk)
+            def _on_ai_chunk(partial_text: str) -> None:
+                nonlocal last_overlay_update, first_token_seen
+                if self._is_interrupted() or not partial_text:
+                    return
+                display_text = strip_think_tags(partial_text)
+                if not display_text:
+                    return
+                now = time.monotonic()
+                with stream_lock:
+                    if not stream_active:
+                        return
+                    if not first_token_seen:
+                        first_token_seen = True
+                        timings["ai_first_token_ms"] = max(
+                            0, round((now - ai_started) * 1000)
+                        )
+                    elif now - last_overlay_update < 0.08:
+                        return
+                    last_overlay_update = now
+                    # Keep enqueueing under the same short lock used to close the
+                    # stream. This guarantees a timed-out worker cannot publish a
+                    # stale chunk after the final/fallback UI state is queued.
+                    if self._overlay:
+                        self._overlay.update_text(display_text)
+
+            try:
+                result = self._ai_processor.process(
+                    raw_text,
+                    mode=self._current_mode,
+                    on_chunk=_on_ai_chunk,
+                )
+            finally:
+                with stream_lock:
+                    stream_active = False
+            timings["ai_total_ms"] = self._elapsed_ms(ai_started)
             final_text = result.text
+
+            if self._is_interrupted() or result.interrupted:
+                logger.info("AI 处理被 Esc 中断，取消本次文字注入")
+                self._overlay_dismiss()
+                self._notify_state("ready")
+                return
 
             if result.fallback:
                 reason = "中断" if result.interrupted else ("超时" if result.timed_out else ("截断" if getattr(result, "truncated", False) else "错误"))
                 logger.warning("AI 处理降级（%s），使用原始文字", reason)
             else:
-                logger.info("AI 处理完成（模式 %s）: %s", self._current_mode, final_text[:60])
+                logger.info("AI 处理完成: mode=%s chars=%d", self._current_mode, len(final_text))
                 # 浮窗保持原始识别文字，不在 AI 处理阶段刷新
 
         # ── CoT 过滤（所有模式统一执行）────────────────────────
@@ -363,12 +451,20 @@ class Pipeline:
             self._notify_state("ready")
             return
 
+        if self._is_interrupted():
+            logger.info("注入前检测到 Esc 中断，取消本次文字注入")
+            self._overlay_dismiss()
+            self._notify_state("ready")
+            return
+
         # ── 文本注入 ────────────────────────────────────────────
-        logger.info("准备注入文字: %s", final_text[:60])
+        logger.info("准备注入文字: chars=%d", len(final_text))
         self._notify_state("injecting")
         self._overlay_set_state("injecting", final_text)
 
+        inject_started = time.monotonic()
         success = self._dispatcher.inject_with_fallback(final_text)
+        timings["inject_ms"] = self._elapsed_ms(inject_started)
         if success:
             logger.info("文字注入成功 [OK]")
             if self._overlay:

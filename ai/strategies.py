@@ -4,9 +4,7 @@ AI 处理策略 — 插件化架构。
 
 每个工作模式（A-F）对应一个策略实现：
   - DirectStrategy:             模式 A，直接返回原文
-  - OpenAIStrategy:             模式 B-F，调用 OpenAI 兼容 API
-  - MeetingMinutesStrategy:     模式 E（V3 新增），专用会议纪要策略
-  - ContentStructuringStrategy: 模式 F（V3 新增），专用内容结构化策略
+  - OpenAIStrategy:             模式 B-F，按场景 Prompt 调用 OpenAI 兼容 API
   - StrategyRegistry:           策略注册表，统一管理策略实例
 
 使用示例::
@@ -75,7 +73,7 @@ class ProcessResult:
             status = "TIMEOUT"
         elif self.truncated:
             status = "TRUNCATED"
-        return f"ProcessResult({status}, mode={self.mode_used!r}, text={self.text[:30]!r})"
+        return f"ProcessResult({status}, mode={self.mode_used!r}, chars={len(self.text)})"
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -243,11 +241,11 @@ class OpenAIStrategy(AIStrategy):
                 finish_reason=finish_reason,
             )
 
-        # Mode C 特殊处理：规范化 prompt 输出
-        if self._mode == "C":
+        # Mode D（AI 指令）特殊处理：移除模型常见的说明性包装。
+        if self._mode == "D":
             processed = self._normalize_prompt_output(processed)
 
-        logger.info("AI 处理完成（模式: %s）: %s...", self._mode, processed[:30])
+        logger.info("AI 处理完成: mode=%s chars=%d", self._mode, len(processed))
         return ProcessResult(
             text=processed,
             mode_used=self._mode,
@@ -256,7 +254,7 @@ class OpenAIStrategy(AIStrategy):
 
     @staticmethod
     def _normalize_prompt_output(text: str) -> str:
-        """清理 Prompt 模式常见跑偏输出。"""
+        """清理 AI 指令模式常见的说明前缀和代码围栏。"""
         cleaned = (text or "").strip()
         if not cleaned:
             return ""
@@ -618,8 +616,8 @@ def build_default_strategies(
     registry.register("A", DirectStrategy())
 
     if client is not None:
-        # 模式 B-D：通用 OpenAI 策略
-        for mode in ("B", "C", "D"):
+        # B-F 的行为完全由场景 Prompt 定义，统一使用同一稳定策略。
+        for mode in ("B", "C", "D", "E", "F"):
             registry.register(
                 mode,
                 OpenAIStrategy(
@@ -628,24 +626,6 @@ def build_default_strategies(
                     custom_prompt=custom_prompts.get(mode, ""),
                 ),
             )
-
-        # 模式 E：专用会议纪要策略
-        registry.register(
-            "E",
-            MeetingMinutesStrategy(
-                client,
-                custom_prompt=custom_prompts.get("E", ""),
-            ),
-        )
-
-        # 模式 F：专用内容结构化策略
-        registry.register(
-            "F",
-            ContentStructuringStrategy(
-                client,
-                custom_prompt=custom_prompts.get("F", ""),
-            ),
-        )
 
     logger.info("AI 策略注册表构建完成，已注册模式: %s", registry.list_modes())
     return registry

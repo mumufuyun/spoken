@@ -50,9 +50,9 @@ class TestMaskSensitive:
 
     def test_mask_api_key(self):
         """API Key 应被脱敏。"""
-        config = {"ai": {"api_key": "sk-1234567890abcdef", "model": "gpt-4"}}
+        config = {"ai": {"api_key": "test-secret-placeholder", "model": "gpt-4"}}
         result = mask_sensitive(config)
-        assert result["ai"]["api_key"] != "sk-1234567890abcdef"
+        assert result["ai"]["api_key"] != "test-secret-placeholder"
         assert "***" in result["ai"]["api_key"]
         assert result["ai"]["model"] == "gpt-4"  # 非敏感字段不变
 
@@ -70,9 +70,9 @@ class TestMaskSensitive:
 
     def test_original_not_modified(self):
         """脱敏不应修改原始字典。"""
-        config = {"ai": {"api_key": "sk-1234567890abcdef"}}
+        config = {"ai": {"api_key": "test-secret-placeholder"}}
         result = mask_sensitive(config)
-        assert config["ai"]["api_key"] == "sk-1234567890abcdef"
+        assert config["ai"]["api_key"] == "test-secret-placeholder"
 
 
 class TestConfigPathResolution:
@@ -162,8 +162,8 @@ class TestValidateConfig:
         _validate_config(config)
         assert config["injection"]["method"] == "auto"
 
-    def test_negative_hybrid_long_form_sec_corrected(self):
-        """负数 long_form_sec 应回退到默认值。"""
-        config = {"asr": {"hybrid": {"long_form_sec": -1}}}
+    def test_invalid_qwen_sample_rate_corrected(self):
+        """不支持的采样率应回退到 16kHz。"""
+        config = {"asr": {"qwen_realtime": {"sample_rate": 44100}}}
         _validate_config(config)
-        assert config["asr"]["hybrid"]["long_form_sec"] == 10
+        assert config["asr"]["qwen_realtime"]["sample_rate"] == 16000

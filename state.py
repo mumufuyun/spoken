@@ -38,31 +38,31 @@ class AppState(str, Enum):
 
 class WorkMode(str, Enum):
     """工作模式。"""
-    DIRECT          = "A"  # 直接注入
-    POLISH          = "B"  # 润色优化
-    TO_PROMPT       = "C"  # 转 Prompt
-    TRANSLATE       = "D"  # 翻译为英文
-    MEETING_MINUTES = "E"  # 会议纪要
-    STRUCTURED      = "F"  # 内容结构化整理
+    DIRECT             = "A"  # 原声直出
+    CHAT               = "B"  # 日常聊天
+    WORK_COMMUNICATION = "C"  # 工作沟通
+    AI_INSTRUCTION     = "D"  # AI 指令
+    DOCUMENT_WRITING   = "E"  # 文档写作
+    TRANSLATE_ENGLISH  = "F"  # 英文翻译
 
 
 # 模式循环顺序
 _MODE_CYCLE = {
-    WorkMode.DIRECT: WorkMode.POLISH,
-    WorkMode.POLISH: WorkMode.TO_PROMPT,
-    WorkMode.TO_PROMPT: WorkMode.TRANSLATE,
-    WorkMode.TRANSLATE: WorkMode.MEETING_MINUTES,
-    WorkMode.MEETING_MINUTES: WorkMode.STRUCTURED,
-    WorkMode.STRUCTURED: WorkMode.DIRECT,
+    WorkMode.DIRECT: WorkMode.CHAT,
+    WorkMode.CHAT: WorkMode.WORK_COMMUNICATION,
+    WorkMode.WORK_COMMUNICATION: WorkMode.AI_INSTRUCTION,
+    WorkMode.AI_INSTRUCTION: WorkMode.DOCUMENT_WRITING,
+    WorkMode.DOCUMENT_WRITING: WorkMode.TRANSLATE_ENGLISH,
+    WorkMode.TRANSLATE_ENGLISH: WorkMode.DIRECT,
 }
 
 MODE_NAMES = {
-    "A": "直接注入",
-    "B": "润色优化",
-    "C": "转 Prompt",
-    "D": "翻译英文",
-    "E": "会议纪要",
-    "F": "内容结构化",
+    "A": "原声直出",
+    "B": "日常聊天",
+    "C": "工作沟通",
+    "D": "AI 指令",
+    "E": "文档写作",
+    "F": "英文翻译",
 }
 
 
@@ -159,6 +159,10 @@ class StateController:
         if mode not in ("A", "B", "C", "D", "E", "F"):
             logger.warning("无效的工作模式: %s", mode)
             return
+        enabled = self._enabled_modes()
+        if mode not in enabled:
+            logger.warning("工作模式 %s 已禁用", mode)
+            return
 
         with self._lock:
             old = self._mode
@@ -175,9 +179,28 @@ class StateController:
         Returns:
             切换后的模式字符串
         """
-        new_mode = _MODE_CYCLE[self._mode]
-        self.set_mode(new_mode.value)
-        return new_mode.value
+        modes = self._enabled_modes()
+        current = self._mode.value
+        index = modes.index(current) if current in modes else -1
+        new_mode = modes[(index + 1) % len(modes)]
+        self.set_mode(new_mode)
+        return new_mode
+
+    def _enabled_modes(self) -> list[str]:
+        if not self._settings:
+            return list("ABCDEF")
+        modes = self._settings.get_section("modes")
+        if not isinstance(modes, dict) or not modes:
+            return list("ABCDEF")
+        ordered = sorted(
+            (
+                (mode, data) for mode, data in modes.items()
+                if mode in "ABCDEF" and isinstance(data, dict) and (mode == "A" or data.get("enabled", True))
+            ),
+            key=lambda item: (int(item[1].get("order", 999)), item[0]),
+        )
+        result = [mode for mode, _ in ordered]
+        return result or ["A"]
 
     # ── 观察者管理 ────────────────────────────────────────────────
 

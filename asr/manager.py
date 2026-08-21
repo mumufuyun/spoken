@@ -18,7 +18,7 @@ ASR 引擎管理器 — 统一管理多引擎的注册、选择、回退和生�
 
     # 注册引擎（按优先级排序）
     mgr.register("windows", WindowsSpeechEngine(...), primary=True)
-    mgr.register("xunfei", XunfeiRealtimeEngine(...))
+    mgr.register("qwen_realtime", QwenRealtimeEngine(...))
 
     # 启动（自动选择可用引擎）
     mgr.start()
@@ -105,7 +105,7 @@ class ASRManager:
         """注册一个 ASR 引擎。
 
         Args:
-            name: 引擎标识名，如 "windows", "xunfei"
+            name: 引擎标识名，如 "windows", "qwen_realtime"
             engine: ASREngine 实例
             primary: 是否为主引擎（优先尝试）
             fallback_order: 回退优先级（数字越小越优先）

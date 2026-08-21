@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Callable, Optional
 
-from .engine import ASREngine
+from .engine import ASREngine, RealtimeASRCallbacks
 
 logger = logging.getLogger(__name__)
 
@@ -160,7 +160,7 @@ class WindowsSpeechEngine(ASREngine):
                     "  1. 打开 Windows 设置 → 隐私和安全性 → 语音\n"
                     "  2. 开启「在线语音识别」开关\n"
                     "  3. 重启 Spoken\n"
-                    "或者将 config.toml 中 [asr] realtime_provider 改为 \"xunfei\" 使用讯飞引擎。"
+                    "也可以在 Spoken 设置中心配置 Qwen Realtime。"
                 ) from exc
             raise RuntimeError(f"Windows 语音识别预检失败: {exc}") from exc
         except Exception as exc:
@@ -239,8 +239,12 @@ class WindowsSpeechEngine(ASREngine):
     # start / stop — 核心接口
     # ══════════════════════════════════════════════════════════════════
 
-    def start(self) -> None:
+    def start(self, callbacks: Optional[RealtimeASRCallbacks] = None) -> None:
         self.ensure_loaded()
+
+        if callbacks is not None:
+            self._on_partial_text = callbacks.partial
+            self._on_final_text = callbacks.final_segment
 
         with self._state_lock:
             self._segments.clear()
@@ -259,20 +263,19 @@ class WindowsSpeechEngine(ASREngine):
         if not self._worker_alive.is_set():
             self._start_persistent_worker()
 
-        # 等待 recognizer 预编译完成（最多等 5s，超时则直接失败，由上层降级到讯飞）
+        # 等待 recognizer 预编译完成（最多 5 秒，失败后由 ASRService 决定恢复策略）
         if not self._recognizer_ready.wait(timeout=5.0):
-            # 预编译超时 → 不再降级到 legacy（legacy 几乎必败），让上层切换引擎
-            logger.warning("recognizer 预编译超时，建议切换到讯飞引擎")
+            logger.warning("Windows Speech recognizer 预编译超时")
             raise RuntimeError(
                 "Windows 语音识别预编译超时。"
-                "请将 config.toml 中 [asr] realtime_provider 改为 \"xunfei\" 使用讯飞引擎。"
+                "请检查 Windows Speech 权限，或在设置中心配置 Qwen Realtime。"
             )
 
         # 确认预编译 recognizer 仍然有效
         if not self._prebuilt_recognizer:
             logger.warning("_recognizer_ready 已 set 但 _prebuilt_recognizer 为 None")
             self._recognizer_ready.clear()
-            raise RuntimeError("Windows 语音识别预编译状态异常，请重试或切换到讯飞引擎")
+            raise RuntimeError("Windows 语音识别预编译状态异常，请重试或切换到 Qwen Realtime")
 
         # 通知 worker 开始识别
         logger.debug(
@@ -290,7 +293,7 @@ class WindowsSpeechEngine(ASREngine):
             self._cmd_stop.set()
             raise RuntimeError(
                 "Windows 语音识别启动超时。"
-                "请将 config.toml 中 [asr] realtime_provider 改为 \"xunfei\" 使用讯飞引擎。"
+                "请检查 Windows Speech 权限，或在设置中心配置 Qwen Realtime。"
             )
 
         if self._start_error:
@@ -306,7 +309,7 @@ class WindowsSpeechEngine(ASREngine):
 
         if not self._is_listening.is_set() and not self._cmd_start.is_set():
             if existing:
-                logger.info("stop() 时未在监听，返回已有结果: %s", existing[:40])
+                logger.info("stop() 时未在监听，返回已有结果: chars=%d", len(existing))
                 return existing
             return existing or ""
 
@@ -330,6 +333,10 @@ class WindowsSpeechEngine(ASREngine):
             result = (self._final_text or self._partial_text).strip()
 
         return result
+
+    def cancel(self) -> None:
+        self._cmd_stop.set()
+        self._is_listening.clear()
 
     @property
     def is_recording(self) -> bool:
@@ -819,7 +826,7 @@ class WindowsSpeechEngine(ASREngine):
         hypothesis = getattr(args, "hypothesis", None)
         raw_text = getattr(hypothesis, "text", "") or ""
         text = _clean_fragment(raw_text)
-        logger.debug("Windows hypothesis 回调: raw=%r, clean=%r", raw_text, text)
+        logger.debug("Windows hypothesis 回调: raw_chars=%d clean_chars=%d", len(raw_text), len(text))
         if not text:
             return
 
@@ -844,10 +851,8 @@ class WindowsSpeechEngine(ASREngine):
         status = getattr(result, "status", None)
         status_name = getattr(status, "name", str(status))
         logger.debug(
-            "Windows result_generated 回调: raw=%r, clean=%r, status=%s",
-            raw_text,
-            text,
-            status_name,
+            "Windows result_generated 回调: raw_chars=%d clean_chars=%d status=%s",
+            len(raw_text), len(text), status_name,
         )
         if status_name and status_name != "SUCCESS":
             logger.debug("Windows 识别结果状态非 SUCCESS: %s", status_name)
