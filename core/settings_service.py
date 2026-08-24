@@ -45,9 +45,13 @@ class SettingsService:
         self._status_callback = status_callback
 
     def get_settings_snapshot(self) -> dict[str, Any]:
-        config = mask_sensitive(self._settings.snapshot())
+        # The settings editor needs the local background text back for editing;
+        # diagnostics/log callers still use mask_sensitive's redacted default.
+        config = mask_sensitive(
+            self._settings.snapshot(), reveal_personal_context=True
+        )
         config["mode_defaults"] = {
-            mode: get_system_prompt(mode) for mode in ("B", "C", "D", "E", "F")
+            mode: get_system_prompt(mode) for mode in ("B", "C", "D", "E", "F", "G")
         }
         for section, path in (("qwen", ("asr", "qwen_realtime")), ("ai", ("ai",))):
             node: Any = config
@@ -92,6 +96,17 @@ class SettingsService:
                 errors.append("AI Base URL 必须使用 http:// 或 https://")
             if not str(ai.get("model", "")).strip():
                 errors.append("启用 AI 时 model 不能为空")
+        personal = candidate.get("personal_context")
+        if personal is None:
+            personal = {"enabled": True, "text": ""}
+            candidate["personal_context"] = personal
+        elif not isinstance(personal, dict):
+            personal = {"enabled": True, "text": ""}
+            candidate["personal_context"] = personal
+            errors.append("personal_context 必须为对象")
+        context_text = personal.get("text", "")
+        if isinstance(context_text, str):
+            personal["text"] = context_text.strip()
         modes = candidate.get("modes", {})
         if not isinstance(modes, dict) or not modes.get("A", {}).get("enabled", True):
             errors.append("模式 A 必须启用")

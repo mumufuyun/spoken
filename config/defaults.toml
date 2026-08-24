@@ -1,7 +1,7 @@
 # Spoken 默认配置。API 密钥仅保存到 Windows Credential Manager。
 
 [app]
-config_version = 4
+config_version = 5
 start_with_windows = false
 
 [hotkey]
@@ -66,12 +66,17 @@ credential_id = "Spoken/ai/openai-compatible"
 timeout_sec = 20
 stream = true
 enable_thinking = false
+output_language = "original"
+
+[personal_context]
+enabled = true
+text = ""
 
 [mode]
 default = "A"
 
 [modes.A]
-name = "原声直出"
+name = "原样转写"
 enabled = true
 order = 10
 prompt = ""
@@ -89,21 +94,27 @@ order = 30
 prompt = ""
 
 [modes.D]
-name = "AI 指令"
+name = "正式材料"
 enabled = true
 order = 40
 prompt = ""
 
 [modes.E]
-name = "文档写作"
+name = "会议记录"
 enabled = true
 order = 50
 prompt = ""
 
 [modes.F]
-name = "英文翻译"
+name = "内容分享"
 enabled = true
 order = 60
+prompt = ""
+
+[modes.G]
+name = "Agent 指令"
+enabled = true
+order = 70
 prompt = ""
 
 [appearance]

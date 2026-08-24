@@ -198,6 +198,61 @@ def _migrate_v4(user_config: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     return result, changed
 
 
+def _migrate_v5(user_config: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Migrate action-oriented A-F modes to raw + six stable scene modes."""
+    original_version = user_config.get("app", {}).get("config_version", 0)
+    result, changed = _migrate_v4(user_config)
+    modes = result.setdefault("modes", {})
+    already_scene_layout = isinstance(modes, dict) and "G" in modes
+
+    if isinstance(modes, dict) and not already_scene_layout:
+        old = copy.deepcopy(modes)
+        rebuilt = {key: value for key, value in old.items() if key not in "ABCDEFG"}
+        for key in ("A", "B", "C"):
+            rebuilt[key] = copy.deepcopy(old.get(key, {}))
+
+        formal = copy.deepcopy(old.get("E", {}))
+        if str(formal.get("name", "")).strip() in {"", "文档写作", "正式表达"}:
+            formal["name"] = "正式材料"
+        formal["order"] = 40
+        rebuilt["D"] = formal
+
+        rebuilt["E"] = {"name": "会议记录", "enabled": True, "order": 50, "prompt": ""}
+        rebuilt["F"] = {"name": "内容分享", "enabled": True, "order": 60, "prompt": ""}
+
+        agent = copy.deepcopy(old.get("D", {}))
+        if str(agent.get("name", "")).strip() in {"", "AI 指令", "Prompt", "转 Prompt", "转Prompt"}:
+            agent["name"] = "Agent 指令"
+        agent["order"] = 70
+        rebuilt["G"] = agent
+
+        modes.clear()
+        modes.update(rebuilt)
+
+        mode_cfg = result.setdefault("mode", {})
+        previous_default = str(mode_cfg.get("default", "A"))
+        mode_cfg["default"] = {"D": "G", "E": "D", "F": "A"}.get(previous_default, previous_default)
+        if previous_default == "F":
+            result.setdefault("ai", {})["output_language"] = "english"
+        changed = True
+
+    personal = result.setdefault("personal_context", {})
+    if not isinstance(personal, dict):
+        result["personal_context"] = {"enabled": True, "text": ""}
+        changed = True
+    else:
+        if "enabled" not in personal:
+            personal["enabled"] = True
+            changed = True
+        if "text" not in personal:
+            personal["text"] = ""
+            changed = True
+    result.setdefault("ai", {}).setdefault("output_language", "original")
+    result.setdefault("app", {})["config_version"] = 5
+    changed = changed or original_version != 5
+    return result, changed
+
+
 class Settings:
     """配置管理类，提供统一的配置读取接口。
 
@@ -246,9 +301,9 @@ class Settings:
             try:
                 with open(target_path, "rb") as f:
                     user_config = tomllib.load(f)
-                user_config, migrated = _migrate_v4(user_config)
+                user_config, migrated = _migrate_v5(user_config)
                 if migrated:
-                    backup = target_path.with_suffix(target_path.suffix + ".v3.bak")
+                    backup = target_path.with_suffix(target_path.suffix + ".v4.bak")
                     if not backup.exists():
                         shutil.copy2(target_path, backup)
                     _atomic_write_toml(target_path, user_config)
@@ -333,7 +388,7 @@ class Settings:
             RuntimeError: tomli-w 未安装时抛出
         """
         self.ensure_user_config_dir()
-        sanitized, _ = _migrate_v4(config)
+        sanitized, _ = _migrate_v5(config)
         with self._write_lock:
             _atomic_write_toml(self._user_config_path, sanitized)
         logger.info("用户配置已保存: %s", self._user_config_path)
@@ -424,6 +479,11 @@ _CONFIG_SCHEMA: dict[str, dict[str, tuple[type, ...]]] = {
         "base_url":      (str,),
         "timeout_sec":   (int, float),
         "enable_thinking": (bool,),
+        "output_language": (str,),
+    },
+    "personal_context": {
+        "enabled":        (bool,),
+        "text":           (str,),
     },
     "mode": {
         "default":       (str,),
@@ -453,8 +513,8 @@ def _validate_config(config: dict[str, Any], *, strict: bool = False) -> list[st
     """
     # 校验 mode.default
     mode_default = config.get("mode", {}).get("default", "A")
-    if mode_default not in ("A", "B", "C", "D", "E", "F"):
-        logger.warning("配置校验: mode.default=%r 无效，应为 A-F，将使用默认值 A", mode_default)
+    if mode_default not in ("A", "B", "C", "D", "E", "F", "G"):
+        logger.warning("配置校验: mode.default=%r 无效，应为 A-G，将使用默认值 A", mode_default)
         config.setdefault("mode", {})["default"] = "A"
 
     # 校验 asr.mode（仅支持 realtime）
@@ -528,6 +588,19 @@ def _validate_config(config: dict[str, Any], *, strict: bool = False) -> list[st
             errors.append("asr.qwen_realtime.sample_rate 仅支持 8000 或 16000")
             config.setdefault("asr", {}).setdefault("qwen_realtime", {})["sample_rate"] = 16000
 
+    output_language = str(config.get("ai", {}).get("output_language", "original")).strip().lower()
+    if output_language not in {"original", "english", "japanese", "korean"}:
+        errors.append("ai.output_language 仅支持 original/english/japanese/korean")
+        config.setdefault("ai", {})["output_language"] = "original"
+
+    personal_context = config.get("personal_context", {})
+    if isinstance(personal_context, dict):
+        context_text = personal_context.get("text", "")
+        if not isinstance(context_text, str):
+            errors.append("personal_context.text 必须为字符串")
+        elif len(context_text) > 8000:
+            errors.append("个人背景资料不能超过 8000 个字符")
+
     # 校验 hotkey.record_mode
     record_mode = str(config.get("hotkey", {}).get("record_mode", "push_to_talk")).strip().lower()
     if record_mode not in ("push_to_talk", "push", "hold", "ptt", "toggle"):
@@ -557,7 +630,9 @@ def _validate_config(config: dict[str, Any], *, strict: bool = False) -> list[st
     return errors
 
 
-def mask_sensitive(config: dict[str, Any]) -> dict[str, Any]:
+def mask_sensitive(
+    config: dict[str, Any], *, reveal_personal_context: bool = False
+) -> dict[str, Any]:
     """返回配置的脱敏副本（敏感字段用 *** 替换）。
 
     用于日志输出等场景，防止 API Key 等敏感信息泄露。
@@ -570,6 +645,10 @@ def mask_sensitive(config: dict[str, Any]) -> dict[str, Any]:
     """
     result = copy.deepcopy(config)
     _mask_recursive(result)
+    if not reveal_personal_context:
+        personal = result.get("personal_context")
+        if isinstance(personal, dict) and personal.get("text"):
+            personal["text"] = "***"
     return result
 
 

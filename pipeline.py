@@ -178,7 +178,7 @@ class Pipeline:
     @current_mode.setter
     def current_mode(self, mode: str) -> None:
         """设置工作模式。"""
-        if mode in ("A", "B", "C", "D", "E", "F"):
+        if mode in tuple("ABCDEFG"):
             self._current_mode = mode
 
     def set_overlay(self, overlay: Optional[OverlayProvider]) -> None:

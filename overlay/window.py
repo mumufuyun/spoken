@@ -652,7 +652,7 @@ window.updateText = function(text) {
 };
 
 window.setMode = function(mode) {
-  var labels = { A: '原声直出', B: '日常聊天', C: '工作沟通', D: 'AI 指令', E: '文档写作', F: '英文翻译' };
+  var labels = { A: '原样转写', B: '日常聊天', C: '工作沟通', D: '正式材料', E: '会议记录', F: '内容分享', G: 'Agent 指令' };
   if (!modeTag) {
     modeTag = document.getElementById('modeTag');
   }

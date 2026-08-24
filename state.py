@@ -3,7 +3,7 @@ spoken/state.py
 应用状态控制器 — 管理 Spoken 的运行时状态。
 
 职责：
-  - 维护当前工作模式（A/B/C/D/E/F）
+  - 维护当前工作模式（A/B/C/D/E/F/G）
   - 维护当前处理状态（ready/recording/recognizing/ai_processing/injecting/error）
   - 通知 UI 层（托盘、浮窗）状态变更
   - 模式切换与持久化
@@ -38,31 +38,34 @@ class AppState(str, Enum):
 
 class WorkMode(str, Enum):
     """工作模式。"""
-    DIRECT             = "A"  # 原声直出
+    DIRECT             = "A"  # 原样转写
     CHAT               = "B"  # 日常聊天
     WORK_COMMUNICATION = "C"  # 工作沟通
-    AI_INSTRUCTION     = "D"  # AI 指令
-    DOCUMENT_WRITING   = "E"  # 文档写作
-    TRANSLATE_ENGLISH  = "F"  # 英文翻译
+    FORMAL_DOCUMENT    = "D"  # 正式材料
+    MEETING_NOTES      = "E"  # 会议记录
+    CONTENT_SHARE      = "F"  # 内容分享
+    AI_INSTRUCTION     = "G"  # Agent 指令
 
 
 # 模式循环顺序
 _MODE_CYCLE = {
     WorkMode.DIRECT: WorkMode.CHAT,
     WorkMode.CHAT: WorkMode.WORK_COMMUNICATION,
-    WorkMode.WORK_COMMUNICATION: WorkMode.AI_INSTRUCTION,
-    WorkMode.AI_INSTRUCTION: WorkMode.DOCUMENT_WRITING,
-    WorkMode.DOCUMENT_WRITING: WorkMode.TRANSLATE_ENGLISH,
-    WorkMode.TRANSLATE_ENGLISH: WorkMode.DIRECT,
+    WorkMode.WORK_COMMUNICATION: WorkMode.FORMAL_DOCUMENT,
+    WorkMode.FORMAL_DOCUMENT: WorkMode.MEETING_NOTES,
+    WorkMode.MEETING_NOTES: WorkMode.CONTENT_SHARE,
+    WorkMode.CONTENT_SHARE: WorkMode.AI_INSTRUCTION,
+    WorkMode.AI_INSTRUCTION: WorkMode.DIRECT,
 }
 
 MODE_NAMES = {
-    "A": "原声直出",
+    "A": "原样转写",
     "B": "日常聊天",
     "C": "工作沟通",
-    "D": "AI 指令",
-    "E": "文档写作",
-    "F": "英文翻译",
+    "D": "正式材料",
+    "E": "会议记录",
+    "F": "内容分享",
+    "G": "Agent 指令",
 }
 
 
@@ -107,7 +110,7 @@ class StateController:
         settings=None,  # Settings 实例（可选，用于持久化）
     ) -> None:
         self._state = AppState.READY
-        self._mode = WorkMode(initial_mode) if initial_mode in ("A", "B", "C", "D", "E", "F") else WorkMode.DIRECT
+        self._mode = WorkMode(initial_mode) if initial_mode in tuple("ABCDEFG") else WorkMode.DIRECT
         self._settings = settings
         self._observers: List[StateObserver] = []
         self._lock = threading.Lock()
@@ -126,7 +129,7 @@ class StateController:
 
     @property
     def mode_str(self) -> str:
-        """当前工作模式字符串（A-F）。"""
+        """当前工作模式字符串（A-G）。"""
         return self._mode.value
 
     def set_state(self, state: AppState | str) -> None:
@@ -154,9 +157,9 @@ class StateController:
         """设置工作模式。
 
         Args:
-            mode: "A" / "B" / "C" / "D" / "E" / "F"
+            mode: "A" 到 "G"
         """
-        if mode not in ("A", "B", "C", "D", "E", "F"):
+        if mode not in tuple("ABCDEFG"):
             logger.warning("无效的工作模式: %s", mode)
             return
         enabled = self._enabled_modes()
@@ -174,7 +177,7 @@ class StateController:
             self._notify_mode(mode)
 
     def cycle_mode(self) -> str:
-        """循环切换工作模式 A → B → C → D → E → F → A。
+        """循环切换工作模式 A → B → C → D → E → F → G → A。
 
         Returns:
             切换后的模式字符串
@@ -188,14 +191,14 @@ class StateController:
 
     def _enabled_modes(self) -> list[str]:
         if not self._settings:
-            return list("ABCDEF")
+            return list("ABCDEFG")
         modes = self._settings.get_section("modes")
         if not isinstance(modes, dict) or not modes:
-            return list("ABCDEF")
+            return list("ABCDEFG")
         ordered = sorted(
             (
                 (mode, data) for mode, data in modes.items()
-                if mode in "ABCDEF" and isinstance(data, dict) and (mode == "A" or data.get("enabled", True))
+                if mode in "ABCDEFG" and isinstance(data, dict) and (mode == "A" or data.get("enabled", True))
             ),
             key=lambda item: (int(item[1].get("order", 999)), item[0]),
         )

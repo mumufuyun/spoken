@@ -13,9 +13,9 @@ spoken/tray/icon.py
 图标设计：
   - 圆形背景（非方形）
   - 中心绘制几何麦克风图形（胶囊体 + 支架弧线 + 底座）
-  - 右下角小角标显示模式字母（A-F）
+  - 右下角小角标显示模式字母（A-G）
 
-右键菜单：退出 / 模式切换（A-F）/ 查看日志
+右键菜单：退出 / 模式切换（A-G）/ 查看日志
 """
 
 from __future__ import annotations
@@ -51,12 +51,13 @@ STATE_TOOLTIPS: dict = {
 
 # AI 模式显示名称
 MODE_NAMES = {
-    "A": "原声直出",
+    "A": "原样转写",
     "B": "日常聊天",
     "C": "工作沟通",
-    "D": "AI 指令",
-    "E": "文档写作",
-    "F": "英文翻译",
+    "D": "正式材料",
+    "E": "会议记录",
+    "F": "内容分享",
+    "G": "Agent 指令",
 }
 
 # 图标尺寸
@@ -75,7 +76,7 @@ class TrayState(str, Enum):
 
 
 def _draw_mode_badge(img: "PIL.Image.Image", mode_label: str, size: int = ICON_SIZE) -> None:
-    """在图标右下角绘制 AI 模式角标（A/B/C/D/E/F）。
+    """在图标右下角绘制 AI 模式角标（A-G）。
     
     Args:
         img: PIL RGBA Image 对象（会被原地修改）
@@ -87,7 +88,7 @@ def _draw_mode_badge(img: "PIL.Image.Image", mode_label: str, size: int = ICON_S
     except ImportError:
         return
     
-    if not mode_label or mode_label.upper() not in "ABCDEF":
+    if not mode_label or mode_label.upper() not in "ABCDEFG":
         return
     
     draw = ImageDraw.Draw(img)

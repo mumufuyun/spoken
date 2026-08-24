@@ -129,7 +129,7 @@ class SpokenApp:
 
         Args:
             config_path: 自定义配置文件路径，None 使用默认路径
-            initial_mode: 覆盖配置文件中的默认模式（A-F）
+            initial_mode: 覆盖配置文件中的默认模式（A-G）
             log_level: 覆盖日志级别
 
         Raises:
@@ -152,7 +152,7 @@ class SpokenApp:
         # ── 3. 初始化状态控制器 ────────────────────────────────────
         from .state import StateController
         initial = initial_mode or self._settings.get("mode", "default", default="A")
-        if initial not in ("A", "B", "C", "D", "E", "F"):
+        if initial not in tuple("ABCDEFG"):
             logger.warning("无效的默认模式: %s，使用 A", initial)
             initial = "A"
         self._state_ctrl = StateController(
@@ -312,7 +312,7 @@ class SpokenApp:
                 "-",
                 default_mode,
             )
-            logger.info("AI 场景处理已禁用，Mode B-F 将直接使用原始识别结果")
+            logger.info("AI 场景处理已禁用，Mode B-G 将直接使用原始识别结果")
             return
 
         from .ai.processor import AIProcessor
@@ -325,7 +325,11 @@ class SpokenApp:
             ai_cfg["api_key"] = ""
         modes = self._settings.get_section("modes")
         mode_cfg = {"prompts": {mode: data.get("prompt", "") for mode, data in modes.items()}}
-        self._ai_processor = AIProcessor.from_config(ai_cfg, mode_config=mode_cfg)
+        self._ai_processor = AIProcessor.from_config(
+            ai_cfg,
+            mode_config=mode_cfg,
+            personal_context_config=self._settings.get_section("personal_context"),
+        )
 
         key_source = {
             "environment": "environment",
@@ -345,7 +349,7 @@ class SpokenApp:
             logger.warning(
                 "AI 场景处理已在配置中启用，但未找到 API Key。"
                 "请在设置中心保存 API Key。"
-                "当前将在 Mode B-F 下自动降级为 Mode A。"
+                "当前将在 Mode B-G 下自动降级为 Mode A。"
             )
         logger.info("AI 处理器已初始化: %s", self._ai_processor)
 
@@ -513,7 +517,11 @@ class SpokenApp:
         credential_id = str(ai_cfg.get("credential_id", ""))
         ai_cfg["api_key"] = self._credential_store.get(credential_id) if ai_cfg.get("enabled") else ""
         mode_cfg = {"prompts": {m: v.get("prompt", "") for m, v in config.get("modes", {}).items()}}
-        new_ai = AIProcessor.from_config(ai_cfg, mode_config=mode_cfg)
+        new_ai = AIProcessor.from_config(
+            ai_cfg,
+            mode_config=mode_cfg,
+            personal_context_config=config.get("personal_context", {}),
+        )
         old_ai, self._ai_processor = self._ai_processor, new_ai
         if self._pipeline:
             self._pipeline.asr_engine = new_engine
@@ -904,15 +912,16 @@ class SpokenApp:
             self._overlay.set_mode(self._mode_label(new_mode))
             if not (self._pipeline and self._pipeline.is_processing):
                 mode_label = {
-                    "A": "原声直出",
+                    "A": "原样转写",
                     "B": "日常聊天",
                     "C": "工作沟通",
-                    "D": "AI 指令",
-                    "E": "文档写作",
-                    "F": "英文翻译",
+                    "D": "正式材料",
+                    "E": "会议记录",
+                    "F": "内容分享",
+                    "G": "Agent 指令",
                 }.get(new_mode, new_mode)
                 suffix = ""
-                if new_mode in ("B", "C", "D", "E", "F") and not self._ai_processor:
+                if new_mode in ("B", "C", "D", "E", "F", "G") and not self._ai_processor:
                     suffix = "；AI 未启用，将直出原文"
                 self._overlay.show()
                 self._overlay.set_mode(self._mode_label(new_mode))
@@ -1213,10 +1222,10 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--mode",
-        choices=["A", "B", "C", "D", "E", "F"],
+        choices=["A", "B", "C", "D", "E", "F", "G"],
         default=None,
         metavar="MODE",
-        help="覆盖默认模式：A=原声直出 B=日常聊天 C=工作沟通 D=AI指令 E=文档写作 F=英文翻译",
+        help="覆盖默认模式：A=原样转写 B=日常聊天 C=工作沟通 D=正式材料 E=会议记录 F=内容分享 G=Agent指令",
     )
     parser.add_argument(
         "--log-level",

@@ -56,13 +56,14 @@ class TestStateController:
         assert ctrl.mode_str == "A"  # 不变
 
     def test_cycle_mode(self):
-        """测试模式循环切换 A→B→C→D→E→F→A。"""
+        """测试模式循环切换 A→B→C→D→E→F→G→A。"""
         ctrl = StateController(initial_mode="A")
         assert ctrl.cycle_mode() == "B"
         assert ctrl.cycle_mode() == "C"
         assert ctrl.cycle_mode() == "D"
         assert ctrl.cycle_mode() == "E"
         assert ctrl.cycle_mode() == "F"
+        assert ctrl.cycle_mode() == "G"
         assert ctrl.cycle_mode() == "A"
 
     def test_set_mode_prefers_async_persist(self):
@@ -137,9 +138,10 @@ class TestWorkMode:
         assert WorkMode.DIRECT.value == "A"
         assert WorkMode.CHAT.value == "B"
         assert WorkMode.WORK_COMMUNICATION.value == "C"
-        assert WorkMode.AI_INSTRUCTION.value == "D"
-        assert WorkMode.DOCUMENT_WRITING.value == "E"
-        assert WorkMode.TRANSLATE_ENGLISH.value == "F"
+        assert WorkMode.FORMAL_DOCUMENT.value == "D"
+        assert WorkMode.MEETING_NOTES.value == "E"
+        assert WorkMode.CONTENT_SHARE.value == "F"
+        assert WorkMode.AI_INSTRUCTION.value == "G"
 
     def test_mode_names(self):
         """模式名称映射应完整。"""
@@ -149,3 +151,4 @@ class TestWorkMode:
         assert "D" in MODE_NAMES
         assert "E" in MODE_NAMES
         assert "F" in MODE_NAMES
+        assert "G" in MODE_NAMES

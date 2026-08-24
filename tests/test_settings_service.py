@@ -15,12 +15,13 @@ class MemoryBackend:
 
 def valid_config():
     return {
-        "app": {"config_version": 4},
+        "app": {"config_version": 5},
         "hotkey": {"record_mode": "toggle", "toggle_record": "alt+r", "switch_mode": "alt+m", "interrupt": "esc"},
         "asr": {"mode": "realtime", "provider": "windows", "fallback_provider": "windows", "language": "zh", "windows": {}, "qwen_realtime": {"base_url": "wss://example.test/realtime", "model": "qwen3-asr-flash-realtime", "credential_id": "Spoken/asr/qwen", "sample_rate": 16000, "vad_threshold": 0.2, "connect_timeout_sec": 10, "final_timeout_sec": 8}},
-        "ai": {"enabled": False, "base_url": "https://example.test/v1", "model": "", "credential_id": "Spoken/ai/openai-compatible", "timeout_sec": 20, "stream": True},
+        "ai": {"enabled": False, "base_url": "https://example.test/v1", "model": "", "credential_id": "Spoken/ai/openai-compatible", "timeout_sec": 20, "stream": True, "output_language": "original"},
+        "personal_context": {"enabled": True, "text": ""},
         "mode": {"default": "A"},
-        "modes": {mode: {"name": mode, "enabled": True, "order": i, "prompt": ""} for i, mode in enumerate("ABCDEF")},
+        "modes": {mode: {"name": mode, "enabled": True, "order": i, "prompt": ""} for i, mode in enumerate("ABCDEFG")},
         "injection": {"method": "auto", "target_window": "smart"},
     }
 
@@ -90,33 +91,60 @@ class TestSettingsService(unittest.TestCase):
 
     def test_snapshot_exposes_effective_default_prompts(self):
         result = self.service.get_settings_snapshot()
-        self.assertIn("日常即时聊天", result["mode_defaults"]["B"])
-        self.assertIn("文档写作", result["mode_defaults"]["E"])
-        self.assertIn("自然英文", result["mode_defaults"]["F"])
+        self.assertIn("日常聊天消息", result["mode_defaults"]["B"])
+        self.assertIn("正式材料", result["mode_defaults"]["D"])
+        self.assertIn("会议记录", result["mode_defaults"]["E"])
+        self.assertIn("内容分享", result["mode_defaults"]["F"])
+        self.assertIn("Agent", result["mode_defaults"]["G"])
         self.assertNotIn("mode_defaults", self.settings.snapshot.return_value)
 
     def test_known_legacy_mode_names_upgrade_without_overwriting_custom_name(self):
         draft = valid_config()
         legacy_names = {
             "A": "直出", "B": "润色", "C": "转 Prompt",
-            "D": "翻译英文", "E": "会议纪要", "F": "结构化整理",
+            "D": "文档写作", "E": "会议纪要", "F": "结构化整理", "G": "AI 指令",
         }
         for mode_id, name in legacy_names.items():
             draft["modes"][mode_id]["name"] = name
         draft["modes"]["F"]["name"] = "我的整理模式"
         modes = self.service.validate_settings(draft)["normalized"]["modes"]
-        self.assertEqual(modes["A"]["name"], "原声直出")
+        self.assertEqual(modes["A"]["name"], "原样转写")
         self.assertEqual(modes["B"]["name"], "日常聊天")
         self.assertEqual(modes["C"]["name"], "工作沟通")
-        self.assertEqual(modes["D"]["name"], "AI 指令")
-        self.assertEqual(modes["E"]["name"], "文档写作")
+        self.assertEqual(modes["D"]["name"], "正式材料")
+        self.assertEqual(modes["E"]["name"], "会议记录")
         self.assertEqual(modes["F"]["name"], "我的整理模式")
+        self.assertEqual(modes["G"]["name"], "Agent 指令")
 
-    def test_legacy_mode_f_name_upgrades_to_english_translation(self):
+    def test_legacy_mode_f_name_upgrades_to_content_share(self):
         draft = valid_config()
         draft["modes"]["F"]["name"] = "结构化整理"
         modes = self.service.validate_settings(draft)["normalized"]["modes"]
-        self.assertEqual(modes["F"]["name"], "英文翻译")
+        self.assertEqual(modes["F"]["name"], "内容分享")
+
+    def test_personal_context_roundtrips_but_default_mask_hides_it(self):
+        from spoken.config.settings import mask_sensitive
+
+        self.settings.snapshot.return_value["personal_context"]["text"] = "工作领域：AI for Science"
+        result = self.service.get_settings_snapshot()
+        self.assertEqual(result["personal_context"]["text"], "工作领域：AI for Science")
+        self.assertEqual(mask_sensitive(self.settings.snapshot.return_value)["personal_context"]["text"], "***")
+
+    def test_personal_context_length_and_output_language_are_validated(self):
+        draft = valid_config()
+        draft["personal_context"]["text"] = "x" * 8001
+        draft["ai"]["output_language"] = "esperanto"
+        result = self.service.validate_settings(draft)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("8000" in error for error in result["errors"]))
+        self.assertTrue(any("output_language" in error for error in result["errors"]))
+
+    def test_missing_personal_context_is_backward_compatible(self):
+        draft = valid_config()
+        draft.pop("personal_context")
+        result = self.service.validate_settings(draft)
+        self.assertTrue(result["ok"], result["errors"])
+        self.assertEqual(result["normalized"]["personal_context"], {"enabled": True, "text": ""})
 
     def test_shared_dashscope_secret_is_saved_for_asr_and_ai(self):
         result = self.service.save_and_apply(valid_config(), {"dashscope": "shared-secret"})

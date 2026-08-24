@@ -13,20 +13,22 @@ AI_MODEL = "deepseek-v4-flash-0731"
 AI_CREDENTIAL_ID = "Spoken/ai/openai-compatible"
 
 _MODE_DEFAULTS = {
-    "A": ("原声直出", 10),
+    "A": ("原样转写", 10),
     "B": ("日常聊天", 20),
     "C": ("工作沟通", 30),
-    "D": ("AI 指令", 40),
-    "E": ("文档写作", 50),
-    "F": ("英文翻译", 60),
+    "D": ("正式材料", 40),
+    "E": ("会议记录", 50),
+    "F": ("内容分享", 60),
+    "G": ("Agent 指令", 70),
 }
 _LEGACY_MODE_NAMES = {
-    "A": {"直出", "直接输出", "直接注入"},
+    "A": {"直出", "直接输出", "直接注入", "原声直出"},
     "B": {"润色", "AI 润色", "润色优化"},
     "C": {"转 Prompt", "转Prompt"},
-    "D": {"翻译英文"},
+    "D": {"文档写作", "正式表达", "翻译英文"},
     "E": {"摘要", "会议纪要"},
-    "F": {"结构化纪要", "结构化整理", "内容结构化"},
+    "F": {"英文翻译", "结构化纪要", "结构化整理", "内容结构化"},
+    "G": {"AI 指令", "Prompt", "转 Prompt", "转Prompt"},
 }
 
 
@@ -56,6 +58,7 @@ def apply_fixed_cloud_preset(config: dict[str, Any]) -> dict[str, Any]:
         "stream": True,
         "enable_thinking": False,
     })
+    ai.setdefault("output_language", "original")
     return config
 
 

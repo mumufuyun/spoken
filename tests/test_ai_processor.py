@@ -89,35 +89,35 @@ class TestAIProcessorProcess:
         assert result.fallback is True
         assert result.mode_used == "A"
 
-    def test_mode_d_calls_ai(self):
-        """Mode D 应调用 AI 并返回可执行指令。"""
+    def test_mode_g_calls_ai(self):
+        """Mode G 应调用 AI 并返回可执行指令。"""
         from spoken.ai.strategies import OpenAIStrategy
         proc = AIProcessor(api_key="demo-key")
         with patch.object(
             OpenAIStrategy, "process",
-            return_value=ProcessResult(text="请检查并修复登录流程。", mode_used="D", fallback=False),
+            return_value=ProcessResult(text="请检查并修复登录流程。", mode_used="G", fallback=False),
         ) as mock_call:
-            result = proc.process("帮我看下登录这里的问题然后修一下", mode="D")
+            result = proc.process("帮我看下登录这里的问题然后修一下", mode="G")
         mock_call.assert_called_once()
         assert result.text == "请检查并修复登录流程。"
-        assert result.mode_used == "D"
+        assert result.mode_used == "G"
 
     def test_mode_f_calls_ai(self):
-        """Mode F 应调用 AI 并返回英文翻译。"""
+        """Mode F 应调用 AI 并返回内容分享。"""
         from spoken.ai.strategies import OpenAIStrategy
         proc = AIProcessor(api_key="demo-key")
-        translated = "Let's review the project tomorrow afternoon and complete the tests."
+        shared = "明天下午，我们一起复盘项目，也顺便把测试补完整。"
         with patch.object(
             OpenAIStrategy, "process",
-            return_value=ProcessResult(text=translated, mode_used="F", fallback=False),
+            return_value=ProcessResult(text=shared, mode_used="F", fallback=False),
         ) as mock_call:
             result = proc.process("我们明天下午做项目复盘，顺便把测试补一下", mode="F")
         mock_call.assert_called_once()
-        assert result.text == translated
+        assert result.text == shared
         assert result.mode_used == "F"
 
-    def test_mode_d_normalizes_template_like_output(self):
-        """Mode D 应清理说明性前缀，只保留最终 AI 指令。"""
+    def test_mode_g_normalizes_template_like_output(self):
+        """Mode G 应清理说明性前缀，只保留最终 AI 指令。"""
         from spoken.ai.client import AIClient
         proc = AIProcessor(api_key="demo-key")
         with patch.object(
@@ -128,9 +128,9 @@ class TestAIProcessorProcess:
                 "finish_reason": "stop",
             },
         ):
-            result = proc.process("写个去重函数", mode="D")
-        assert result.text == "请写一个 Python 函数，接收列表输入并保持顺序去重。"
-        assert result.mode_used == "D"
+            result = proc.process("写个去重函数", mode="G")
+        assert result.text == "请写一个 Python 函数,接收列表输入并保持顺序去重。"
+        assert result.mode_used == "G"
         assert result.finish_reason == "stop"
 
     def test_truncated_response_falls_back_to_original_text(self):
@@ -150,8 +150,8 @@ class TestAIProcessorProcess:
         assert result.truncated is True
         assert result.finish_reason == "length"
 
-    def test_mode_d_strips_code_fence_output(self):
-        """Mode D 应去掉模型偶发返回的代码围栏。"""
+    def test_mode_g_strips_code_fence_output(self):
+        """Mode G 应去掉模型偶发返回的代码围栏。"""
         from spoken.ai.strategies import OpenAIStrategy
         normalized = OpenAIStrategy._normalize_prompt_output("```text\nPrompt：\n请总结这段会议记录并提炼待办。\n```")
         assert normalized == "请总结这段会议记录并提炼待办。"
@@ -188,30 +188,37 @@ class TestPrompts:
     def test_get_system_prompt_b(self):
         """Mode B prompt 应面向日常聊天。"""
         prompt = get_system_prompt("B")
-        assert "日常即时聊天" in prompt
+        assert "日常聊天消息" in prompt
 
     def test_get_system_prompt_c(self):
         """Mode C prompt 应面向工作沟通。"""
         prompt = get_system_prompt("C")
-        assert "即时工作交流" in prompt
+        assert "工作沟通消息" in prompt
         assert "负责人" in prompt
 
     def test_get_system_prompt_d(self):
-        """Mode D prompt 应明确要求可执行 AI 指令。"""
+        """Mode D prompt 应面向正式材料。"""
         prompt = get_system_prompt("D")
-        assert "完整指令" in prompt
-        assert "不得虚构文件" in prompt
-
-    def test_get_system_prompt_e(self):
-        """Mode E prompt 应面向正式文档写作。"""
-        prompt = get_system_prompt("E")
-        assert "正式邮件" in prompt
+        assert "正式材料" in prompt
         assert "工作汇报" in prompt
 
+    def test_get_system_prompt_e(self):
+        """Mode E prompt 应面向会议记录。"""
+        prompt = get_system_prompt("E")
+        assert "会议记录" in prompt
+        assert "待办事项" in prompt
+
     def test_get_system_prompt_f(self):
-        """Mode F prompt 应面向英文翻译。"""
+        """Mode F prompt 应面向内容分享。"""
         prompt = get_system_prompt("F")
-        assert "自然英文" in prompt
+        assert "内容分享" in prompt
+        assert "小红书" in prompt
+
+    def test_get_system_prompt_g(self):
+        """Mode G prompt 应明确要求可执行 Agent 指令。"""
+        prompt = get_system_prompt("G")
+        assert "可直接执行指令" in prompt
+        assert "不回答问题、不执行任务" in prompt
 
     def test_custom_prompt_overrides_default(self):
         """自定义 prompt 应覆盖默认值。"""
@@ -222,7 +229,7 @@ class TestPrompts:
     def test_empty_custom_uses_default(self):
         """空自定义 prompt 应使用默认值。"""
         result = get_system_prompt("B", custom_prompt="")
-        assert "日常即时聊天" in result
+        assert "日常聊天消息" in result
 
     def test_invalid_mode_raises(self):
         """无效模式应抛出 ValueError。"""

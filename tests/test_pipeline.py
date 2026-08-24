@@ -89,9 +89,11 @@ class TestPipelineMode:
         assert pipeline.current_mode == "B"
         pipeline.current_mode = "C"
         assert pipeline.current_mode == "C"
+        pipeline.current_mode = "G"
+        assert pipeline.current_mode == "G"
         # 无效模式应被忽略
         pipeline.current_mode = "X"
-        assert pipeline.current_mode == "C"
+        assert pipeline.current_mode == "G"
 
     def test_try_start_not_processing(self):
         """非处理状态时应允许开始。"""
