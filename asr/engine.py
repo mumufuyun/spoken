@@ -2,7 +2,7 @@
 spoken/asr/engine.py
 ASR 引擎抽象基类。
 
-定义统一接口，具体实现在各子类中（如 WindowsSpeechEngine、XunfeiRealtimeEngine）。
+定义统一接口，具体实现在各子类中（WindowsSpeechEngine、QwenRealtimeEngine）。
 """
 
 from __future__ import annotations
@@ -10,9 +10,20 @@ from __future__ import annotations
 import io
 import logging
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from time import monotonic
+from typing import Callable
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class RealtimeASRCallbacks:
+    partial: Callable[[str], None] = lambda _text: None
+    final_segment: Callable[[str], None] = lambda _text: None
+    completed: Callable[[str], None] = lambda _text: None
+    error: Callable[[str], None] = lambda _message: None
 
 
 class ASREngine(ABC):
@@ -30,6 +41,7 @@ class ASREngine(ABC):
 
     def __init__(self) -> None:
         self._loaded = False
+        self._loaded_at = 0.0
 
     @property
     def is_loaded(self) -> bool:
@@ -73,6 +85,30 @@ class ASREngine(ABC):
             raise RuntimeError(
                 f"{type(self).__name__} 尚未加载，请先调用 load()"
             )
+
+    def cancel(self) -> None:
+        """Cancel a live session. Concrete realtime engines may override."""
+        try:
+            self.stop()  # type: ignore[attr-defined]
+        except Exception:
+            logger.debug("取消 ASR 会话时发生异常", exc_info=True)
+
+    def prewarm(self) -> None:
+        """Prepare the next realtime session without blocking the caller.
+
+        Local engines do not need prewarming. Cloud realtime engines may
+        override this hook, but the work they start must remain asynchronous.
+        """
+        return None
+
+    def health_check(self) -> dict:
+        return {
+            "provider": type(self).__name__,
+            "loaded": self._loaded,
+            "recording": bool(getattr(self, "is_recording", False)),
+            "uptime_sec": max(0.0, monotonic() - self._loaded_at) if self._loaded_at else 0.0,
+            "last_error": "",
+        }
 
     def transcribe_file(self, wav_path: str, language: Optional[str] = None) -> str:
         """从文件路径读取音频并转录。

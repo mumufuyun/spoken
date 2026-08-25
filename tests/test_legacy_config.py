@@ -2,7 +2,7 @@
 遗留配置自动修复测试。
 
 测试 _fix_legacy_config 方法：
-1. 检测并修复旧版 win+space 快捷键
+1. 检测并修复旧版快捷键
 2. 无遗留配置时不做修改
 3. settings 为空时安全返回
 
@@ -23,8 +23,8 @@ class TestFixLegacyConfig(unittest.TestCase):
         app._settings = settings
         return app
 
-    def test_fix_win_space_to_alt_r(self):
-        """检测到 win+space 时应自动修复为 alt+r。"""
+    def test_fix_win_space_to_alt_a(self):
+        """检测到 win+space 时应自动修复为 alt+a。"""
         settings = MagicMock()
         settings.get.return_value = "win+space"
         app = self._make_app(settings)
@@ -32,21 +32,21 @@ class TestFixLegacyConfig(unittest.TestCase):
         app._fix_legacy_config()
 
         settings.set_and_save_async.assert_called_once_with(
-            "hotkey", "toggle_record", "alt+r"
+            "hotkey", "toggle_record", "alt+a"
         )
 
-    def test_no_fix_when_alt_r(self):
-        """当前已是 alt+r 时不应修改。"""
+    def test_no_fix_when_alt_a(self):
+        """当前已是 alt+a 时不应修改。"""
         settings = MagicMock()
-        settings.get.return_value = "alt+r"
+        settings.get.return_value = "alt+a"
         app = self._make_app(settings)
 
         app._fix_legacy_config()
 
         settings.set_and_save_async.assert_not_called()
 
-    def test_no_fix_when_custom_hotkey(self):
-        """使用其他自定义快捷键时不应修改。"""
+    def test_custom_hotkey_is_preserved(self):
+        """自定义录音快捷键不应被遗留迁移覆盖。"""
         settings = MagicMock()
         settings.get.return_value = "ctrl+alt+r"
         app = self._make_app(settings)
@@ -62,17 +62,17 @@ class TestFixLegacyConfig(unittest.TestCase):
         # 不应抛出异常
         app._fix_legacy_config()
 
-    def test_default_value_is_alt_r(self):
-        """get 方法的 default 参数应为 alt+r。"""
+    def test_default_value_is_alt_a(self):
+        """get 方法的 default 参数应为 alt+a。"""
         settings = MagicMock()
-        settings.get.return_value = "alt+r"  # 返回默认值
+        settings.get.return_value = "alt+a"  # 返回默认值
         app = self._make_app(settings)
 
         app._fix_legacy_config()
 
         # 验证 get 被正确调用
         settings.get.assert_called_once_with(
-            "hotkey", "toggle_record", default="alt+r"
+            "hotkey", "toggle_record", default="alt+a"
         )
 
 

@@ -3,7 +3,7 @@ spoken/ai/processor.py
 AI 处理器 — 策略调度器。
 
 职责：
-  - 注册和管理 AI 处理策略（模式 A-F）
+  - 注册和管理 AI 处理策略（模式 A-G）
   - 根据模式选择对应策略执行
   - 维护 AIClient 实例（供多个策略复用）
   - 提供与 v1 兼容的接口
@@ -13,14 +13,13 @@ AI 处理器 — 策略调度器。
     AIProcessor (调度器)
         ├── AIStrategy (接口)
         │     ├── DirectStrategy   → 模式 A
-        │     └── OpenAIStrategy   → 模式 B-F
+        │     └── OpenAIStrategy   → 模式 B-G（翻译输出时也用于 A）
         └── AIClient (OpenAI API 封装)
 """
 
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from typing import Callable, Dict, Optional
 
@@ -36,25 +35,31 @@ class AIProcessor:
     兼容 v1 接口，内部使用策略模式实现。
     """
 
-    ENV_API_KEY = "SPOKEN_AI_API_KEY"
-
     def __init__(
         self,
         base_url: str = "https://api.openai.com/v1",
         api_key: str = "",
         model: str = "gpt-4o-mini",
         timeout_sec: float = 10.0,
+        stream: bool = True,
+        enable_thinking: Optional[bool] = None,
         custom_prompt_b: str = "",
         custom_prompt_c: str = "",
         custom_prompt_d: str = "",
         custom_prompt_e: str = "",
         custom_prompt_f: str = "",
+        custom_prompt_g: str = "",
+        personal_context: str = "",
+        personal_context_enabled: bool = True,
+        output_language: str = "original",
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._key_source = self._detect_key_source(api_key)
         self._api_key = self._resolve_api_key(api_key)
         self._model = model
         self._timeout_sec = timeout_sec
+        self._stream = bool(stream)
+        self._enable_thinking = enable_thinking
         self._mode_timeouts: dict[str, float] = {}
         self._custom_prompts = {
             "B": custom_prompt_b,
@@ -62,7 +67,11 @@ class AIProcessor:
             "D": custom_prompt_d,
             "E": custom_prompt_e,
             "F": custom_prompt_f,
+            "G": custom_prompt_g,
         }
+        self._personal_context = personal_context.strip() if personal_context_enabled else ""
+        self._personal_context_enabled = bool(personal_context_enabled)
+        self._output_language = str(output_language or "original").strip().lower()
 
         # 中断信号
         self.interrupt_event: threading.Event = threading.Event()
@@ -77,11 +86,21 @@ class AIProcessor:
     # ── 策略注册 ──────────────────────────────────────────────────
 
     def _register_default_strategies(self) -> None:
-        """注册默认的策略（A-F）。"""
-        self.register("A", DirectStrategy())
+        """注册默认的策略（A-G）。"""
+        if self._output_language == "original":
+            self.register("A", DirectStrategy())
+        else:
+            self.register(
+                "A",
+                OpenAIStrategy(
+                    client=self._get_or_create_client(),
+                    mode="A",
+                    output_language=self._output_language,
+                ),
+            )
 
-        # B-F 使用 OpenAI 策略，但只有客户端就绪后才可用
-        for mode in ("B", "C", "D", "E", "F"):
+        # B-G 使用 OpenAI 策略，但只有客户端就绪后才可用
+        for mode in ("B", "C", "D", "E", "F", "G"):
             self.register(
                 mode,
                 OpenAIStrategy(
@@ -89,6 +108,8 @@ class AIProcessor:
                     mode=mode,
                     custom_prompt=self._custom_prompts.get(mode, ""),
                     mode_timeout_sec=self._mode_timeouts.get(mode),
+                    personal_context=self._personal_context,
+                    output_language=self._output_language,
                 ),
             )
 
@@ -116,7 +137,7 @@ class AIProcessor:
 
         Args:
             text: ASR 识别出的原始文字
-            mode: 处理模式 "A" / "B" / "C" / "D" / "E" / "F"
+            mode: 处理模式 "A" 到 "G"
             on_chunk: 流式回调
 
         Returns:
@@ -152,7 +173,7 @@ class AIProcessor:
 
     def set_mode_timeout(self, mode: str, timeout_sec: float) -> None:
         """为特定模式设置超时时间。"""
-        if mode in ("B", "C", "D", "E", "F") and timeout_sec > 0:
+        if mode in ("A", "B", "C", "D", "E", "F", "G") and timeout_sec > 0:
             self._mode_timeouts[mode] = timeout_sec
             # 更新已有策略
             strategy = self._strategies.get(mode)
@@ -190,6 +211,8 @@ class AIProcessor:
                 api_key=self._api_key,
                 model=self._model,
                 timeout_sec=self._timeout_sec,
+                stream=self._stream,
+                enable_thinking=self._enable_thinking,
             )
         return self._client
 
@@ -198,24 +221,23 @@ class AIProcessor:
 
     @classmethod
     def _detect_key_source(cls, config_key: str) -> str:
-        env_key = os.environ.get(cls.ENV_API_KEY, "")
-        if env_key:
-            return "environment"
         if config_key:
             return "config"
         return "missing"
 
     @classmethod
     def _resolve_api_key(cls, config_key: str) -> str:
-        env_key = os.environ.get(cls.ENV_API_KEY, "")
-        if env_key:
-            return env_key
         return config_key
 
     @classmethod
-    def from_config(cls, config: dict, mode_config: dict | None = None) -> "AIProcessor":
+    def from_config(
+        cls,
+        config: dict,
+        mode_config: dict | None = None,
+        personal_context_config: dict | None = None,
+    ) -> "AIProcessor":
         """从配置字典创建实例（兼容 v1 接口）。"""
-        custom_b = custom_c = custom_d = custom_e = custom_f = ""
+        custom_b = custom_c = custom_d = custom_e = custom_f = custom_g = ""
         if mode_config:
             prompts = mode_config.get("prompts", {})
             if isinstance(prompts, dict):
@@ -224,6 +246,9 @@ class AIProcessor:
                 custom_d = str(prompts.get("D", ""))
                 custom_e = str(prompts.get("E", ""))
                 custom_f = str(prompts.get("F", ""))
+                custom_g = str(prompts.get("G", ""))
+
+        personal_context_config = personal_context_config or {}
 
         base_url = str(config.get("base_url", "https://api.openai.com/v1"))
         stripped = base_url.rstrip("/")
@@ -253,11 +278,17 @@ class AIProcessor:
             api_key=resolved_key,
             model=str(config.get("model", "gpt-4o-mini")),
             timeout_sec=float(config.get("timeout_sec", 10.0)),
+            stream=bool(config.get("stream", True)),
+            enable_thinking=bool(config.get("enable_thinking", False)) if "enable_thinking" in config else None,
             custom_prompt_b=custom_b,
             custom_prompt_c=custom_c,
             custom_prompt_d=custom_d,
             custom_prompt_e=custom_e,
             custom_prompt_f=custom_f,
+            custom_prompt_g=custom_g,
+            personal_context=str(personal_context_config.get("text", "")),
+            personal_context_enabled=bool(personal_context_config.get("enabled", True)),
+            output_language=str(config.get("output_language", "original")),
         )
 
     def __repr__(self) -> str:

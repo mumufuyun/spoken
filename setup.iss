@@ -101,7 +101,7 @@ begin
     Exec('cmd.exe', '/c powershell -Command "Add-Type -TypeDefinition \''using System; using System.Runtime.InteropServices; public class Shell32 { [DllImport(\"shell32.dll\")] public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2); }\''; [Shell32]::SHChangeNotify(0x08000000, 0, 0, 0)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     
     // 4. 修复旧版快捷键配置
-    Exec('cmd.exe', '/c powershell -Command "$cfg=[System.Environment]::GetFolderPath(''ApplicationData'')+''\Spoken\config.toml''; if(Test-Path $cfg){$c=Get-Content $cfg -Raw -Encoding UTF8; if($c -match ''win\+space''){$c=$c -replace ''win\+space'',''alt+r''; Set-Content $cfg $c -Encoding UTF8 -NoNewline}}"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('cmd.exe', '/c powershell -Command "$cfg=[System.Environment]::GetFolderPath(''ApplicationData'')+''\Spoken\config.toml''; if(Test-Path $cfg){$c=Get-Content $cfg -Raw -Encoding UTF8; $c=$c -replace ''win\+space|alt\+r'',''alt+a''; Set-Content $cfg $c -Encoding UTF8 -NoNewline}"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     
     // 5. 后台延迟重启 Explorer（避免黑屏）— 在10秒后执行，不阻塞安装完成
     Exec('powershell.exe', '-Command "Start-Sleep -Seconds 10; Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500; Start-Process explorer.exe"', '', SW_HIDE, ewNoWait, ResultCode);

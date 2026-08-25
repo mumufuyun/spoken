@@ -50,9 +50,9 @@ class TestMaskSensitive:
 
     def test_mask_api_key(self):
         """API Key 应被脱敏。"""
-        config = {"ai": {"api_key": "sk-1234567890abcdef", "model": "gpt-4"}}
+        config = {"ai": {"api_key": "test-secret-placeholder", "model": "gpt-4"}}
         result = mask_sensitive(config)
-        assert result["ai"]["api_key"] != "sk-1234567890abcdef"
+        assert result["ai"]["api_key"] != "test-secret-placeholder"
         assert "***" in result["ai"]["api_key"]
         assert result["ai"]["model"] == "gpt-4"  # 非敏感字段不变
 
@@ -70,9 +70,14 @@ class TestMaskSensitive:
 
     def test_original_not_modified(self):
         """脱敏不应修改原始字典。"""
-        config = {"ai": {"api_key": "sk-1234567890abcdef"}}
+        config = {"ai": {"api_key": "test-secret-placeholder"}}
         result = mask_sensitive(config)
-        assert config["ai"]["api_key"] == "sk-1234567890abcdef"
+        assert config["ai"]["api_key"] == "test-secret-placeholder"
+
+    def test_personal_context_is_hidden_unless_explicitly_revealed(self):
+        config = {"personal_context": {"enabled": True, "text": "工作领域：AI for Science"}}
+        assert mask_sensitive(config)["personal_context"]["text"] == "***"
+        assert mask_sensitive(config, reveal_personal_context=True)["personal_context"]["text"] == "工作领域：AI for Science"
 
 
 class TestConfigPathResolution:
@@ -144,8 +149,8 @@ class TestValidateConfig:
         assert config["mode"]["default"] == "A"
 
     def test_extended_mode_kept(self):
-        """新增模式 D-F 应被视为合法默认模式。"""
-        for mode in ("D", "E", "F"):
+        """新增模式 D-G 应被视为合法默认模式。"""
+        for mode in ("D", "E", "F", "G"):
             config = {"mode": {"default": mode}}
             _validate_config(config)
             assert config["mode"]["default"] == mode
@@ -162,8 +167,33 @@ class TestValidateConfig:
         _validate_config(config)
         assert config["injection"]["method"] == "auto"
 
-    def test_negative_hybrid_long_form_sec_corrected(self):
-        """负数 long_form_sec 应回退到默认值。"""
-        config = {"asr": {"hybrid": {"long_form_sec": -1}}}
+    def test_invalid_qwen_sample_rate_corrected(self):
+        """不支持的采样率应回退到 16kHz。"""
+        config = {"asr": {"qwen_realtime": {"sample_rate": 44100}}}
         _validate_config(config)
-        assert config["asr"]["hybrid"]["long_form_sec"] == 10
+        assert config["asr"]["qwen_realtime"]["sample_rate"] == 16000
+
+
+class TestCurrentSchemaSave:
+    def test_save_keeps_v5_and_scene_mapping(self, tmp_path):
+        from spoken.config.settings import Settings
+
+        target = tmp_path / "config.toml"
+        config = {
+            "app": {"config_version": 5},
+            "mode": {"default": "G"},
+            "modes": {mode: {"name": mode, "enabled": True, "order": index, "prompt": ""}
+                      for index, mode in enumerate("ABCDEFG")},
+            "personal_context": {"enabled": True, "text": "常用术语：BioMaster"},
+            "ai": {"output_language": "original"},
+        }
+        settings = Settings(config, target)
+        settings.save_user_config(config)
+
+        import tomllib
+        with target.open("rb") as stream:
+            saved = tomllib.load(stream)
+        assert saved["app"]["config_version"] == 5
+        assert saved["mode"]["default"] == "G"
+        assert set(saved["modes"]) >= set("ABCDEFG")
+        assert saved["personal_context"]["text"] == "常用术语：BioMaster"

@@ -2,11 +2,9 @@
 spoken/ai/strategies.py
 AI 处理策略 — 插件化架构。
 
-每个工作模式（A-F）对应一个策略实现：
+每个工作模式（A-G）对应一个策略实现：
   - DirectStrategy:             模式 A，直接返回原文
-  - OpenAIStrategy:             模式 B-F，调用 OpenAI 兼容 API
-  - MeetingMinutesStrategy:     模式 E（V3 新增），专用会议纪要策略
-  - ContentStructuringStrategy: 模式 F（V3 新增），专用内容结构化策略
+  - OpenAIStrategy:             模式 B-G，按场景 Prompt 调用 OpenAI 兼容 API
   - StrategyRegistry:           策略注册表，统一管理策略实例
 
 使用示例::
@@ -26,10 +24,11 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import unicodedata
 from abc import ABC, abstractmethod
 from typing import Callable, Dict, List, Optional
 
-from .prompts import get_system_prompt, get_mode_name
+from .prompts import compose_system_prompt, get_mode_name
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +74,7 @@ class ProcessResult:
             status = "TIMEOUT"
         elif self.truncated:
             status = "TRUNCATED"
-        return f"ProcessResult({status}, mode={self.mode_used!r}, text={self.text[:30]!r})"
+        return f"ProcessResult({status}, mode={self.mode_used!r}, chars={len(self.text)})"
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -142,11 +141,11 @@ class DirectStrategy(AIStrategy):
 
 
 # ══════════════════════════════════════════════════════════════════════
-# OpenAI API 策略（模式 B-F）
+# OpenAI API 策略（模式 A-G；A 仅在翻译输出时使用）
 # ══════════════════════════════════════════════════════════════════════
 
 class OpenAIStrategy(AIStrategy):
-    """模式 B-F：通过 OpenAI 兼容 API 处理。
+    """通过 OpenAI 兼容 API 按场景处理文本。
 
     不同模式通过 system prompt 区分。
     """
@@ -158,11 +157,15 @@ class OpenAIStrategy(AIStrategy):
         *,
         custom_prompt: str = "",
         mode_timeout_sec: Optional[float] = None,
+        personal_context: str = "",
+        output_language: str = "original",
     ) -> None:
         self._client = client
         self._mode = mode
         self._custom_prompt = custom_prompt
         self._mode_timeout_sec = mode_timeout_sec
+        self._personal_context = personal_context
+        self._output_language = output_language
 
     @property
     def mode(self) -> str:
@@ -180,7 +183,12 @@ class OpenAIStrategy(AIStrategy):
             return ProcessResult(text="", mode_used=self._mode)
 
         deadline = self._mode_timeout_sec or timeout_sec
-        system_prompt = get_system_prompt(self._mode, custom_prompt=self._custom_prompt)
+        system_prompt = compose_system_prompt(
+            self._mode,
+            custom_prompt=self._custom_prompt,
+            personal_context=self._personal_context,
+            output_language=self._output_language,
+        )
 
         result_holder: list = []
         done_event = threading.Event()
@@ -231,7 +239,7 @@ class OpenAIStrategy(AIStrategy):
 
         # 解析结果
         finish_reason = payload.get("finish_reason")
-        processed = str(payload.get("text", "")).strip()
+        processed = unicodedata.normalize("NFKC", str(payload.get("text", "")).strip())
 
         if finish_reason == "length" and len(processed) < len(text) * 0.3:
             logger.warning("AI 输出被截断，回退原始文字")
@@ -243,11 +251,11 @@ class OpenAIStrategy(AIStrategy):
                 finish_reason=finish_reason,
             )
 
-        # Mode C 特殊处理：规范化 prompt 输出
-        if self._mode == "C":
+        # Mode G（Agent 指令）特殊处理：移除模型常见的说明性包装。
+        if self._mode == "G":
             processed = self._normalize_prompt_output(processed)
 
-        logger.info("AI 处理完成（模式: %s）: %s...", self._mode, processed[:30])
+        logger.info("AI 处理完成: mode=%s chars=%d", self._mode, len(processed))
         return ProcessResult(
             text=processed,
             mode_used=self._mode,
@@ -256,7 +264,7 @@ class OpenAIStrategy(AIStrategy):
 
     @staticmethod
     def _normalize_prompt_output(text: str) -> str:
-        """清理 Prompt 模式常见跑偏输出。"""
+        """清理 AI 指令模式常见的说明前缀和代码围栏。"""
         cleaned = (text or "").strip()
         if not cleaned:
             return ""
@@ -264,21 +272,14 @@ class OpenAIStrategy(AIStrategy):
         cleaned = re.sub(r"^```(?:[a-z0-9_+-]+)?\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
 
-        prefixes = [
-            "以下是优化后的prompt：", "以下是优化后的 prompt：",
-            "以下是prompt：", "以下是 prompt：",
-            "下面是优化后的prompt：", "下面是优化后的 prompt：",
-            "下面是prompt：", "下面是 prompt：",
-            "可以使用以下prompt：", "可以使用以下 prompt：",
-            "这是一个可用的prompt：", "这是一个可用的 prompt：",
-            "优化后的prompt：", "优化后的 prompt：",
-            "prompt：", "Prompt:", "Prompt：",
-        ]
-        lowered = cleaned.lower()
-        for prefix in prefixes:
-            if lowered.startswith(prefix.lower()):
-                cleaned = cleaned[len(prefix):].lstrip()
-                break
+        cleaned = re.sub(
+            r"^(?:(?:以下|下面)是|可以使用以下|这是一个可用的)?\s*"
+            r"(?:优化后的\s*)?prompt\s*[:：]\s*",
+            "",
+            cleaned,
+            count=1,
+            flags=re.IGNORECASE,
+        )
 
         cleaned = re.sub(
             r"^(?:你可以这样写|你可以这样输入|可以这样写|可以这样输入|请将以下内容发送给 AI)[:：]\s*",
@@ -601,11 +602,13 @@ def build_default_strategies(
     client: Optional["AIClient"] = None,
     *,
     custom_prompts: Optional[Dict[str, str]] = None,
+    personal_context: str = "",
+    output_language: str = "original",
 ) -> StrategyRegistry:
     """构建包含默认策略的注册表。
 
     Args:
-        client: AIClient 实例（模式 B-F 需要）
+        client: AIClient 实例（模式 B-G 需要）
         custom_prompts: 各模式的自定义 prompt，如 {"B": "你是...", "E": "..."}
 
     Returns:
@@ -614,38 +617,28 @@ def build_default_strategies(
     registry = StrategyRegistry()
     custom_prompts = custom_prompts or {}
 
-    # 模式 A：无需 client
-    registry.register("A", DirectStrategy())
+    # 原语言下 A 直接输出；选择翻译目标时，A 也需要模型。
+    if client is not None and output_language != "original":
+        registry.register(
+            "A",
+            OpenAIStrategy(client, mode="A", output_language=output_language),
+        )
+    else:
+        registry.register("A", DirectStrategy())
 
     if client is not None:
-        # 模式 B-D：通用 OpenAI 策略
-        for mode in ("B", "C", "D"):
+        # B-G 的行为完全由场景 Prompt 定义，统一使用同一稳定策略。
+        for mode in ("B", "C", "D", "E", "F", "G"):
             registry.register(
                 mode,
                 OpenAIStrategy(
                     client,
                     mode=mode,
                     custom_prompt=custom_prompts.get(mode, ""),
+                    personal_context=personal_context,
+                    output_language=output_language,
                 ),
             )
-
-        # 模式 E：专用会议纪要策略
-        registry.register(
-            "E",
-            MeetingMinutesStrategy(
-                client,
-                custom_prompt=custom_prompts.get("E", ""),
-            ),
-        )
-
-        # 模式 F：专用内容结构化策略
-        registry.register(
-            "F",
-            ContentStructuringStrategy(
-                client,
-                custom_prompt=custom_prompts.get("F", ""),
-            ),
-        )
 
     logger.info("AI 策略注册表构建完成，已注册模式: %s", registry.list_modes())
     return registry

@@ -13,9 +13,9 @@ spoken/tray/icon.py
 图标设计：
   - 圆形背景（非方形）
   - 中心绘制几何麦克风图形（胶囊体 + 支架弧线 + 底座）
-  - 右下角小角标显示模式字母（A-F）
+  - 右下角小角标显示模式字母（A-G）
 
-右键菜单：退出 / 模式切换（A-F）/ 查看日志
+右键菜单：退出 / 模式切换（A-G）/ 查看日志
 """
 
 from __future__ import annotations
@@ -51,12 +51,13 @@ STATE_TOOLTIPS: dict = {
 
 # AI 模式显示名称
 MODE_NAMES = {
-    "A": "直接注入",
-    "B": "润色优化",
-    "C": "转 Prompt",
-    "D": "翻译英文",
-    "E": "会议纪要",
-    "F": "内容结构化",
+    "A": "原样转写",
+    "B": "日常聊天",
+    "C": "工作沟通",
+    "D": "正式材料",
+    "E": "会议记录",
+    "F": "内容分享",
+    "G": "Agent 指令",
 }
 
 # 图标尺寸
@@ -75,7 +76,7 @@ class TrayState(str, Enum):
 
 
 def _draw_mode_badge(img: "PIL.Image.Image", mode_label: str, size: int = ICON_SIZE) -> None:
-    """在图标右下角绘制 AI 模式角标（A/B/C/D/E/F）。
+    """在图标右下角绘制 AI 模式角标（A-G）。
     
     Args:
         img: PIL RGBA Image 对象（会被原地修改）
@@ -87,7 +88,7 @@ def _draw_mode_badge(img: "PIL.Image.Image", mode_label: str, size: int = ICON_S
     except ImportError:
         return
     
-    if not mode_label or mode_label.upper() not in "ABCDEF":
+    if not mode_label or mode_label.upper() not in "ABCDEFG":
         return
     
     draw = ImageDraw.Draw(img)
@@ -445,8 +446,10 @@ class TrayIcon:
         on_view_log: Optional[Callable[[], None]] = None,
         on_pause_resume: Optional[Callable[[bool], None]] = None,
         on_engine_change: Optional[Callable[[str], None]] = None,
+        on_open_settings: Optional[Callable[[], None]] = None,
         initial_mode: str = "A",
-        initial_engine: str = "xunfei",
+        initial_engine: str = "windows",
+        modes: Optional[dict] = None,
         show_mode_indicator: bool = True,
         done_flash_ms: int = 1500,
     ) -> None:
@@ -457,7 +460,7 @@ class TrayIcon:
             on_quit: 退出回调
             on_view_log: 查看日志回调
             on_pause_resume: 暂停/恢复回调，参数 True=暂停, False=恢复
-            on_engine_change: 引擎切换回调，参数为引擎名 "meituan"/"xunfei"/"windows"
+            on_engine_change: 遗留兼容回调；引擎切换应通过设置中心完成
             initial_mode: 初始 AI 模式
             initial_engine: 初始 ASR 引擎
             show_mode_indicator: 是否在图标右下角显示模式角标
@@ -468,8 +471,17 @@ class TrayIcon:
         self._on_view_log = on_view_log
         self._on_pause_resume = on_pause_resume
         self._on_engine_change = on_engine_change
+        self._on_open_settings = on_open_settings
         self._current_mode = initial_mode
         self._current_engine = initial_engine
+        if isinstance(modes, dict) and modes:
+            ordered = sorted(
+                ((key, value) for key, value in modes.items() if key in MODE_NAMES and (key == "A" or value.get("enabled", True))),
+                key=lambda item: (int(item[1].get("order", 999)), item[0]),
+            )
+            self._mode_names = {key: str(value.get("name", MODE_NAMES[key])) for key, value in ordered}
+        else:
+            self._mode_names = dict(MODE_NAMES)
         self._show_mode = show_mode_indicator
         self._done_flash_ms = done_flash_ms
 
@@ -543,27 +555,38 @@ class TrayIcon:
         Args:
             mode: "A" / "B" / "C" / "D" / "E" / "F"
         """
-        if mode not in ("A", "B", "C", "D", "E", "F"):
+        if mode not in self._mode_names:
             logger.warning("无效的模式: %s", mode)
             return
         with self._lock:
             self._current_mode = mode
         self._update_icon()
-        logger.info("AI 模式切换为: %s（%s）", mode, MODE_NAMES.get(mode, ""))
+        logger.info("AI 模式切换为: %s（%s）", mode, self._mode_names.get(mode, ""))
 
     def set_engine(self, engine: str) -> None:
         """更新当前 ASR 引擎，刷新菜单状态。
 
         Args:
-            engine: "meituan" / "xunfei" / "windows"
+            engine: "qwen_realtime" / "windows"
         """
-        if engine not in ("meituan", "xunfei", "windows"):
+        if engine not in ("qwen_realtime", "windows"):
             logger.warning("无效的引擎: %s", engine)
             return
         with self._lock:
             self._current_engine = engine
         self._update_menu()
         logger.info("ASR 引擎切换为: %s", engine)
+
+    def set_modes(self, modes: dict) -> None:
+        ordered = sorted(
+            ((key, value) for key, value in modes.items() if key in MODE_NAMES and (key == "A" or value.get("enabled", True))),
+            key=lambda item: (int(item[1].get("order", 999)), item[0]),
+        )
+        self._mode_names = {key: str(value.get("name", MODE_NAMES[key])) for key, value in ordered} or {"A": MODE_NAMES["A"]}
+        if self._current_mode not in self._mode_names:
+            self._current_mode = next(iter(self._mode_names))
+        self._update_menu()
+        self._update_icon()
 
     def flash_done(self) -> None:
         """注入完成：短暂切换到就绪（绿色）状态，给用户视觉反馈。"""
@@ -626,7 +649,7 @@ class TrayIcon:
         items = []
 
         # 模式选择（radio 互斥）
-        for mode_key, mode_name in MODE_NAMES.items():
+        for mode_key, mode_name in self._mode_names.items():
             items.append(
                 self._pystray.MenuItem(
                     f"模式 {mode_key}：{mode_name}",
@@ -638,31 +661,14 @@ class TrayIcon:
 
         items.append(self._pystray.Menu.SEPARATOR)
 
-        # 设置子菜单
-        setting_items = []
-
-        # 引擎选择
-        engine_names = {
-            "meituan": "美团 ASR",
-            "xunfei": "讯飞实时",
-            "windows": "Windows 原生",
-        }
-        for engine_key, engine_name in engine_names.items():
-            setting_items.append(
+        if self._on_open_settings:
+            items.append(
                 self._pystray.MenuItem(
-                    engine_name,
-                    self._make_engine_handler(engine_key),
-                    checked=lambda item, e=engine_key: self._current_engine == e,
-                    radio=True,
+                    "打开设置",
+                    lambda icon=None, item=None: self._on_open_settings(),
+                    default=True,
                 )
             )
-
-        items.append(
-            self._pystray.MenuItem(
-                "引擎选择",
-                self._pystray.Menu(*setting_items),
-            )
-        )
 
         items.append(self._pystray.Menu.SEPARATOR)
 

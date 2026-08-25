@@ -11,7 +11,9 @@ from __future__ import annotations
 import copy
 import logging
 import os
+import shutil
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -122,50 +124,133 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return result
 
 
+def _atomic_write_toml(path: Path, config: dict[str, Any]) -> None:
+    if tomli_w is None:
+        raise RuntimeError("写入 TOML 需要安装 tomli-w：pip install tomli-w")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix="spoken-", suffix=".toml.tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as file:
+            tomli_w.dump(config, file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp_name, path)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
+
 # 敏感配置键（日志中脱敏显示）
 _SENSITIVE_KEYS = frozenset({"api_key", "secret", "password", "token"})
 
-# 不允许被用户空值覆盖的敏感字段路径（保护打包后的默认密钥）
-# 格式: (section, key) 或 (section, subsection, key)
-_PROTECTED_FIELDS: list[tuple[str, ...]] = [
-    ("asr", "xunfei", "app_id"),
-    ("asr", "xunfei", "api_key"),
-    ("asr", "xunfei", "api_secret"),
-    ("ai", "api_key"),
-]
+_LEGACY_SECRET_FIELDS = {
+    "api_key", "api_secret", "app_key", "app_secret", "secret", "password", "token"
+}
 
 
-def _preserve_sensitive_defaults(config: dict[str, Any], defaults: dict[str, Any]) -> None:
-    """保护敏感字段：若用户配置提供空值，但默认值有有效值，则恢复默认值。
+def _migrate_v4(user_config: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Migrate legacy provider/mode fields and discard plaintext secrets."""
+    result = copy.deepcopy(user_config)
+    changed = False
+    asr = result.setdefault("asr", {})
+    if isinstance(asr, dict):
+        legacy_provider = str(asr.pop("realtime_provider", "") or "").lower()
+        if legacy_provider:
+            asr["provider"] = "windows" if legacy_provider in {"xunfei", "meituan"} else legacy_provider
+            changed = True
+        for section in ("xunfei", "meituan", "hybrid"):
+            if section in asr:
+                asr.pop(section, None)
+                changed = True
+        if "fallback_order" in asr:
+            asr.pop("fallback_order", None)
+            changed = True
 
-    这解决了旧版本用户配置文件（空 api_key）覆盖新版本默认值的问题。
-    """
-    for path in _PROTECTED_FIELDS:
-        # 获取默认值
-        default_node = defaults
-        for key in path:
-            if not isinstance(default_node, dict) or key not in default_node:
-                break
-            default_node = default_node[key]
-        else:
-            # 默认值存在且非空
-            if default_node:
-                # 检查用户配置
-                user_node = config
-                for key in path[:-1]:
-                    if not isinstance(user_node, dict) or key not in user_node:
-                        break
-                    user_node = user_node[key]
-                else:
-                    last_key = path[-1]
-                    if isinstance(user_node, dict) and last_key in user_node:
-                        user_value = user_node[last_key]
-                        if user_value == "" or user_value is None:
-                            user_node[last_key] = copy.deepcopy(default_node)
-                            logger.info(
-                                "敏感字段保护: %s 用户值为空，恢复默认值",
-                                ".".join(path),
-                            )
+    ai = result.get("ai", {})
+    if isinstance(ai, dict) and "api_key" in ai:
+        ai.pop("api_key", None)
+        changed = True
+
+    old_mode = result.get("mode", {})
+    prompts = old_mode.pop("prompts", {}) if isinstance(old_mode, dict) else {}
+    modes = result.setdefault("modes", {})
+    if isinstance(prompts, dict) and isinstance(modes, dict):
+        for mode, prompt in prompts.items():
+            modes.setdefault(mode, {})["prompt"] = prompt
+        changed = changed or bool(prompts)
+
+    def strip_secrets(node: Any) -> None:
+        nonlocal changed
+        if not isinstance(node, dict):
+            return
+        for key in list(node):
+            if key.lower() in _LEGACY_SECRET_FIELDS:
+                node.pop(key, None)
+                changed = True
+            else:
+                strip_secrets(node[key])
+
+    strip_secrets(result)
+    result.setdefault("app", {})["config_version"] = 4
+    return result, changed
+
+
+def _migrate_v5(user_config: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Migrate action-oriented A-F modes to raw + six stable scene modes."""
+    original_version = user_config.get("app", {}).get("config_version", 0)
+    result, changed = _migrate_v4(user_config)
+    modes = result.setdefault("modes", {})
+    already_scene_layout = isinstance(modes, dict) and "G" in modes
+
+    if isinstance(modes, dict) and not already_scene_layout:
+        old = copy.deepcopy(modes)
+        rebuilt = {key: value for key, value in old.items() if key not in "ABCDEFG"}
+        for key in ("A", "B", "C"):
+            rebuilt[key] = copy.deepcopy(old.get(key, {}))
+
+        formal = copy.deepcopy(old.get("E", {}))
+        if str(formal.get("name", "")).strip() in {"", "文档写作", "正式表达"}:
+            formal["name"] = "正式材料"
+        formal["order"] = 40
+        rebuilt["D"] = formal
+
+        rebuilt["E"] = {"name": "会议记录", "enabled": True, "order": 50, "prompt": ""}
+        rebuilt["F"] = {"name": "内容分享", "enabled": True, "order": 60, "prompt": ""}
+
+        agent = copy.deepcopy(old.get("D", {}))
+        if str(agent.get("name", "")).strip() in {"", "AI 指令", "Prompt", "转 Prompt", "转Prompt"}:
+            agent["name"] = "Agent 指令"
+        agent["order"] = 70
+        rebuilt["G"] = agent
+
+        modes.clear()
+        modes.update(rebuilt)
+
+        mode_cfg = result.setdefault("mode", {})
+        previous_default = str(mode_cfg.get("default", "A"))
+        mode_cfg["default"] = {"D": "G", "E": "D", "F": "A"}.get(previous_default, previous_default)
+        if previous_default == "F":
+            result.setdefault("ai", {})["output_language"] = "english"
+        changed = True
+
+    personal = result.setdefault("personal_context", {})
+    if not isinstance(personal, dict):
+        result["personal_context"] = {"enabled": True, "text": ""}
+        changed = True
+    else:
+        if "enabled" not in personal:
+            personal["enabled"] = True
+            changed = True
+        if "text" not in personal:
+            personal["text"] = ""
+            changed = True
+    result.setdefault("ai", {}).setdefault("output_language", "original")
+    result.setdefault("app", {})["config_version"] = 5
+    changed = changed or original_version != 5
+    return result, changed
 
 
 class Settings:
@@ -216,6 +301,13 @@ class Settings:
             try:
                 with open(target_path, "rb") as f:
                     user_config = tomllib.load(f)
+                user_config, migrated = _migrate_v5(user_config)
+                if migrated:
+                    backup = target_path.with_suffix(target_path.suffix + ".v4.bak")
+                    if not backup.exists():
+                        shutil.copy2(target_path, backup)
+                    _atomic_write_toml(target_path, user_config)
+                    logger.warning("旧配置已迁移并备份到: %s", backup)
                 config = _deep_merge(config, user_config)
                 logger.info("已加载用户配置: %s", target_path)
             except Exception as e:
@@ -223,10 +315,18 @@ class Settings:
         else:
             logger.info("用户配置文件不存在，使用默认配置: %s", target_path)
 
-        # 3. 保护敏感字段：用户配置若提供空值，不覆盖默认值中的有效值
-        _preserve_sensitive_defaults(config, defaults)
+        # This personal build intentionally exposes only the shared DashScope key.
+        # Endpoints, models and protocol parameters cannot be overridden by stale
+        # user configuration.
+        from .presets import apply_fixed_cloud_preset, apply_fixed_interaction_preset, apply_mode_defaults
+        apply_fixed_cloud_preset(config)
+        apply_fixed_interaction_preset(config)
+        apply_mode_defaults(config)
+        appearance = config.setdefault("appearance", {})
+        if appearance.get("overlay_position") == "bottom_center":
+            appearance["overlay_position"] = "lower_center"
 
-        # 4. 校验配置合法性
+        # 3. 校验配置合法性
         _validate_config(config)
 
         return cls(config, target_path)
@@ -287,14 +387,10 @@ class Settings:
         Raises:
             RuntimeError: tomli-w 未安装时抛出
         """
-        if tomli_w is None:
-            raise RuntimeError(
-                "写入 TOML 需要安装 tomli-w：pip install tomli-w"
-            )
         self.ensure_user_config_dir()
+        sanitized, _ = _migrate_v5(config)
         with self._write_lock:
-            with open(self._user_config_path, "wb") as f:
-                tomli_w.dump(config, f)
+            _atomic_write_toml(self._user_config_path, sanitized)
         logger.info("用户配置已保存: %s", self._user_config_path)
 
     def _set_value(self, *keys: str, value: Any) -> None:
@@ -311,6 +407,18 @@ class Settings:
         """获取当前配置快照，避免异步保存时写出半更新状态。"""
         with self._config_lock:
             return copy.deepcopy(self._config)
+
+    def snapshot(self, *, masked: bool = False) -> dict[str, Any]:
+        result = self._snapshot_config()
+        return mask_sensitive(result) if masked else result
+
+    def replace_and_save(self, config: dict[str, Any]) -> None:
+        """Validate, atomically persist, then publish a complete config snapshot."""
+        candidate = copy.deepcopy(config)
+        _validate_config(candidate, strict=True)
+        self.save_user_config(candidate)
+        with self._config_lock:
+            self._config = candidate
 
     def _schedule_async_save(self, delay_sec: float = 0.15) -> None:
         """延迟异步保存，合并短时间内的连续配置修改。"""
@@ -363,12 +471,19 @@ _CONFIG_SCHEMA: dict[str, dict[str, tuple[type, ...]]] = {
     "asr": {
         "mode":          (str,),
         "language":      (str,),
-        "realtime_provider": (str,),
+        "provider":       (str,),
+        "fallback_provider": (str,),
     },
     "ai": {
         "enabled":       (bool,),
         "base_url":      (str,),
         "timeout_sec":   (int, float),
+        "enable_thinking": (bool,),
+        "output_language": (str,),
+    },
+    "personal_context": {
+        "enabled":        (bool,),
+        "text":           (str,),
     },
     "mode": {
         "default":       (str,),
@@ -390,7 +505,7 @@ _CONFIG_SCHEMA: dict[str, dict[str, tuple[type, ...]]] = {
 }
 
 
-def _validate_config(config: dict[str, Any]) -> None:
+def _validate_config(config: dict[str, Any], *, strict: bool = False) -> list[str]:
     """校验配置合法性，发现问题时记录警告但不阻止启动。
 
     Args:
@@ -398,8 +513,8 @@ def _validate_config(config: dict[str, Any]) -> None:
     """
     # 校验 mode.default
     mode_default = config.get("mode", {}).get("default", "A")
-    if mode_default not in ("A", "B", "C", "D", "E", "F"):
-        logger.warning("配置校验: mode.default=%r 无效，应为 A-F，将使用默认值 A", mode_default)
+    if mode_default not in ("A", "B", "C", "D", "E", "F", "G"):
+        logger.warning("配置校验: mode.default=%r 无效，应为 A-G，将使用默认值 A", mode_default)
         config.setdefault("mode", {})["default"] = "A"
 
     # 校验 asr.mode（仅支持 realtime）
@@ -422,14 +537,17 @@ def _validate_config(config: dict[str, Any]) -> None:
         )
         config.setdefault("injection", {})["target_window"] = "smart"
 
-    # 校验 asr.realtime_provider
-    asr_provider = str(config.get("asr", {}).get("realtime_provider", "windows")).strip().lower()
-    if asr_provider not in ("windows", "xunfei", "meituan"):
+    errors: list[str] = []
+
+    # 校验 asr.provider
+    asr_provider = str(config.get("asr", {}).get("provider", "windows")).strip().lower()
+    if asr_provider not in ("windows", "qwen_realtime"):
         logger.warning(
-            "配置校验: asr.realtime_provider=%r 无效，应为 windows/xunfei/meituan，将使用默认值 windows",
-            config.get("asr", {}).get("realtime_provider"),
+            "配置校验: asr.provider=%r 无效，应为 windows/qwen_realtime，将使用默认值 windows",
+            config.get("asr", {}).get("provider"),
         )
-        config.setdefault("asr", {})["realtime_provider"] = "windows"
+        errors.append("asr.provider 仅支持 windows 或 qwen_realtime")
+        config.setdefault("asr", {})["provider"] = "windows"
 
     windows_cfg = config.get("asr", {}).get("windows", {})
     if isinstance(windows_cfg, dict):
@@ -450,16 +568,38 @@ def _validate_config(config: dict[str, Any]) -> None:
                 logger.warning("配置校验: asr.windows.%s=%r 无效，应为正数", float_key, value)
                 config.setdefault("asr", {}).setdefault("windows", {})[float_key] = default_value
 
-    # 校验 asr.hybrid 配置
-    hybrid_cfg = config.get("asr", {}).get("hybrid", {})
-    if isinstance(hybrid_cfg, dict):
-        hybrid_long_form = hybrid_cfg.get("long_form_sec", 10)
+    qwen_cfg = config.get("asr", {}).get("qwen_realtime", {})
+    if isinstance(qwen_cfg, dict):
+        for float_key, default_value in (
+            ("vad_threshold", 0.2), ("connect_timeout_sec", 10.0), ("final_timeout_sec", 8.0)
+        ):
+            value = qwen_cfg.get(float_key, default_value)
+            try:
+                if float(value) <= 0:
+                    raise ValueError
+            except Exception:
+                errors.append(f"asr.qwen_realtime.{float_key} 必须为正数")
+                config.setdefault("asr", {}).setdefault("qwen_realtime", {})[float_key] = default_value
+        sample_rate = qwen_cfg.get("sample_rate", 16000)
         try:
-            if float(hybrid_long_form) <= 0:
+            if int(sample_rate) not in (8000, 16000):
                 raise ValueError
         except Exception:
-            logger.warning("配置校验: asr.hybrid.long_form_sec=%r 无效，应为正数", hybrid_long_form)
-            config.setdefault("asr", {}).setdefault("hybrid", {})["long_form_sec"] = 10
+            errors.append("asr.qwen_realtime.sample_rate 仅支持 8000 或 16000")
+            config.setdefault("asr", {}).setdefault("qwen_realtime", {})["sample_rate"] = 16000
+
+    output_language = str(config.get("ai", {}).get("output_language", "original")).strip().lower()
+    if output_language not in {"original", "english", "japanese", "korean"}:
+        errors.append("ai.output_language 仅支持 original/english/japanese/korean")
+        config.setdefault("ai", {})["output_language"] = "original"
+
+    personal_context = config.get("personal_context", {})
+    if isinstance(personal_context, dict):
+        context_text = personal_context.get("text", "")
+        if not isinstance(context_text, str):
+            errors.append("personal_context.text 必须为字符串")
+        elif len(context_text) > 8000:
+            errors.append("个人背景资料不能超过 8000 个字符")
 
     # 校验 hotkey.record_mode
     record_mode = str(config.get("hotkey", {}).get("record_mode", "push_to_talk")).strip().lower()
@@ -484,10 +624,15 @@ def _validate_config(config: dict[str, Any]) -> None:
                         type(value).__name__, value,
                     )
 
+    if strict and errors:
+        raise ValueError("; ".join(errors))
     logger.debug("配置校验完成")
+    return errors
 
 
-def mask_sensitive(config: dict[str, Any]) -> dict[str, Any]:
+def mask_sensitive(
+    config: dict[str, Any], *, reveal_personal_context: bool = False
+) -> dict[str, Any]:
     """返回配置的脱敏副本（敏感字段用 *** 替换）。
 
     用于日志输出等场景，防止 API Key 等敏感信息泄露。
@@ -500,6 +645,10 @@ def mask_sensitive(config: dict[str, Any]) -> dict[str, Any]:
     """
     result = copy.deepcopy(config)
     _mask_recursive(result)
+    if not reveal_personal_context:
+        personal = result.get("personal_context")
+        if isinstance(personal, dict) and personal.get("text"):
+            personal["text"] = "***"
     return result
 
 

@@ -40,9 +40,34 @@ logger = logging.getLogger(__name__)
 WIN_W = 640
 WIN_H_INIT = 120
 WIN_H_MAX = 420
-BOTTOM_OFFSET = 80
+LOWER_CENTER_RATIO = 0.64
+EDGE_MARGIN = 48
 POLL_MS = 20
 TOPMOST_INTERVAL_VISIBLE_SEC = 0.25
+
+
+def calculate_overlay_position(
+    work_area: tuple[int, int, int, int],
+    height: int,
+    position: str = "lower_center",
+) -> tuple[int, int]:
+    """Return logical window coordinates inside a monitor work area.
+
+    ``lower_center`` keeps the overlay's center at 64% of the usable screen
+    height.  This is visibly below center while leaving roughly one third of
+    the screen free for bottom-aligned text inputs.
+    """
+    left, top, width, work_height = work_area
+    x = left + max(0, (width - WIN_W) // 2)
+    if position == "top_center":
+        y = top + EDGE_MARGIN
+    elif position == "center":
+        y = top + (work_height - height) // 2
+    else:
+        center_y = top + int(work_height * LOWER_CENTER_RATIO)
+        y = center_y - height // 2
+    max_y = top + max(EDGE_MARGIN, work_height - height - EDGE_MARGIN)
+    return x, max(top + EDGE_MARGIN, min(y, max_y))
 
 # ═══════════════════════════════════════════════════════════════════════
 # 命令
@@ -54,6 +79,7 @@ CMD_SET_STATE = "set_state"
 CMD_HIDE = "hide"
 CMD_DESTROY = "destroy"
 CMD_SET_MODE = "set_mode"
+CMD_SET_APPEARANCE = "set_appearance"
 
 # ═══════════════════════════════════════════════════════════════════════
 # HTML/CSS/JS — 浮窗 UI
@@ -539,6 +565,17 @@ window.setState = function(state, data) {
     setContent(text || '正在聆听...', text ? '' : 'dim', true, false);
     scheduleAutoResize();
   }
+  else if (state === 'finalizing') {
+    dot.className = 'dot ai-processing';
+    statusText.className = 'status-text ai-processing';
+    statusText.textContent = '正在完成识别';
+    stopWave();
+    createWaveBars(3, 'orange');
+    animateWave();
+    var finalizingText = (data && data.text) ? data.text : '';
+    setContent(finalizingText || '正在获取最终识别结果...', 'dim', false, false);
+    scheduleAutoResize();
+  }
   else if (state === 'ai_processing') {
     dot.className = 'dot ai-processing';
     statusText.className = 'status-text ai-processing';
@@ -547,7 +584,7 @@ window.setState = function(state, data) {
     createWaveBars(4, 'orange');
     animateWave();
     var aiText = (data && data.text) ? data.text : '';
-    setContent(aiText || '正在润色文本...', '', false, false);
+    setContent(aiText || '正在处理文本...', '', false, false);
     scheduleAutoResize();
   }
   else if (state === 'injecting') {
@@ -609,13 +646,13 @@ window.updateText = function(text) {
     window.setState('recognizing', { text: text });
   } else if (currentState === 'recording' || currentState === 'recognizing') {
     window.setState('recognizing', { text: text });
-  } else if (currentState === 'ai_processing' || currentState === 'injecting') {
+  } else if (currentState === 'finalizing' || currentState === 'ai_processing' || currentState === 'injecting') {
     setContent(text, '', false, true);
   }
 };
 
 window.setMode = function(mode) {
-  var labels = { A: '直出', B: '润色', C: 'Prompt', D: '翻译', E: '会议纪要', F: '结构化' };
+  var labels = { A: '原样转写', B: '日常聊天', C: '工作沟通', D: '正式材料', E: '会议记录', F: '内容分享', G: 'Agent 指令' };
   if (!modeTag) {
     modeTag = document.getElementById('modeTag');
   }
@@ -664,7 +701,6 @@ class _OverlayAPI:
         except Exception:
             pass
 
-
 class OverlayWindow:
     """录音状态浮窗 — WebView2 渲染。
 
@@ -693,8 +729,9 @@ class OverlayWindow:
         self._visible = False
         self._current_mode = "A"
         self._current_text = ""
+        self._position = "lower_center"
         self._api = _OverlayAPI(self)
-        self._screen_cache = None  # (sw, sh)
+        self._screen_cache = None  # (left, top, work_width, work_height), logical px
         # Win32 置顶始终启用（on_top=True 直接传入，不再动态检测）
         self._hwnd_cache: Optional[int] = None  # 缓存窗口句柄
         self._last_hwnd_source: Optional[str] = None
@@ -731,6 +768,9 @@ class OverlayWindow:
 
     def set_state(self, state: str, text: str = "") -> None:
         self._cmd_queue.put((CMD_SET_STATE, {"state": state, "text": text}))
+
+    def apply_appearance(self, appearance: dict) -> None:
+        self._cmd_queue.put((CMD_SET_APPEARANCE, dict(appearance)))
 
     def hide(self) -> None:
         self._cmd_queue.put((CMD_HIDE, None))
@@ -773,9 +813,11 @@ class OverlayWindow:
                 True,
             )
 
+            from pathlib import Path
+            overlay_url = (Path(__file__).resolve().parents[1] / "ui" / "overlay.html").as_uri()
             window_kwargs = {
                 "title": "Spoken",
-                "html": OVERLAY_HTML,
+                "url": overlay_url,
                 "width": WIN_W,
                 "height": WIN_H_INIT,
                 "frameless": True,
@@ -905,6 +947,8 @@ class OverlayWindow:
                 self._do_destroy()
             elif cmd == CMD_SET_MODE:
                 self._do_set_mode(data)
+            elif cmd == CMD_SET_APPEARANCE:
+                self._do_set_appearance(data)
         except Exception as e:
             logger.error("Overlay 命令执行异常: cmd=%s, err=%s", cmd, e)
 
@@ -1003,24 +1047,53 @@ class OverlayWindow:
         logger.info("浮窗设置模式: %s", mode)
         self._eval_js(f'window.setMode({json.dumps(mode)})')
 
+    def _do_set_appearance(self, appearance: dict) -> None:
+        self._position = str(appearance.get("overlay_position", "lower_center"))
+        if self._position == "bottom_center":  # V4.0 legacy value
+            self._position = "lower_center"
+        self._eval_js(f'window.applyAppearance({json.dumps(appearance, ensure_ascii=False)})')
+        if self._visible:
+            self._move_center_bottom(WIN_H_INIT)
+
     # ══════════════════════════════════════════════════════════════════
     # 窗口操作
     # ══════════════════════════════════════════════════════════════════
 
     def _cache_screen_size(self) -> None:
-        """缓存屏幕尺寸。"""
+        """Cache the cursor monitor's taskbar-excluded logical work area."""
         try:
-            import tkinter as tk
-            r = tk.Tk()
-            self._screen_cache = (r.winfo_screenwidth(), r.winfo_screenheight())
-            r.destroy()
+            import webview
+            screens = list(webview.screens)
+            if not screens:
+                raise RuntimeError("pywebview did not return any screens")
+            chosen = screens[0]
+            if _IS_WINDOWS:
+                point = ctypes.wintypes.POINT()
+                if ctypes.windll.user32.GetCursorPos(ctypes.byref(point)):
+                    for screen in screens:
+                        if (
+                            screen.x <= point.x < screen.x + screen.width
+                            and screen.y <= point.y < screen.y + screen.height
+                        ):
+                            chosen = screen
+                            break
+            frame = getattr(chosen, "frame", None)
+            if frame is not None:
+                self._screen_cache = (
+                    int(frame.X), int(frame.Y), int(frame.Width), int(frame.Height)
+                )
+            else:
+                self._screen_cache = (chosen.x, chosen.y, chosen.width, chosen.height)
         except Exception:
-            self._screen_cache = (1920, 1080)
+            self._screen_cache = (0, 0, 1920, 1080)
 
     def _show_and_position(self) -> None:
         if not self._window or not self._dom_ready.is_set():
             return
         try:
+            # Follow the monitor where the user is currently working and use
+            # its work area so taskbars on any edge are automatically excluded.
+            self._cache_screen_size()
             # 恢复窗口透明度（初始隐藏时设为了完全透明）
             self._restore_window_opacity()
             # 先移动到底部，再显示，避免窗口在屏幕中央闪烁后跳到底部
@@ -1090,9 +1163,7 @@ class OverlayWindow:
     def _move_center_bottom(self, height: int) -> None:
         if not self._screen_cache:
             return
-        sw, sh = self._screen_cache
-        x = (sw - WIN_W) // 2
-        y = sh - height - BOTTOM_OFFSET
+        x, y = calculate_overlay_position(self._screen_cache, height, self._position)
         try:
             self._window.move(x, y)
         except Exception:

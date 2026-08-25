@@ -1,135 +1,77 @@
-"""
-配置迁移属性测试。
-
-Property 2: Config backward compatibility
-For any existing config file format from version V2,
-when the application loads the config,
-then the settings should be correctly migrated to version V3 format.
-
-Property 3: Config forward compatibility
-For any config file with unknown keys,
-when the application loads the config,
-then unknown keys should be preserved and not cause errors.
-
-Validates: Requirements 8.1, 8.2, 8.3
-"""
-
 import unittest
 
 
-class TestConfigBackwardCompatibility(unittest.TestCase):
-    """Property 2: 测试配置向后兼容。"""
+class TestConfigV5Migration(unittest.TestCase):
+    def test_legacy_provider_and_secrets_are_removed(self):
+        from spoken.config.migration import migrate_to_v5
 
-    def test_migrate_v2_basic_config(self):
-        """V2 基本配置应正确迁移。"""
-        from spoken.config.migration import migrate_v2_to_v3
-
-        v2_config = {
-            "hotkey": {
-                "record_mode": "toggle",
-                "toggle_record": "alt+r",
-            },
+        old = {
             "asr": {
-                "mode": "realtime",
-                "language": "zh",
+                "realtime_provider": "xunfei",
+                "fallback_order": "xunfei, windows",
+                "xunfei": {"api_key": "secret", "api_secret": "secret"},
+            },
+            "ai": {"api_key": "secret"},
+        }
+        new = migrate_to_v5(old)
+        self.assertEqual(new["app"]["config_version"], 5)
+        self.assertEqual(new["asr"]["provider"], "windows")
+        self.assertNotIn("xunfei", new["asr"])
+        self.assertNotIn("fallback_order", new["asr"])
+        self.assertNotIn("api_key", new["ai"])
+
+    def test_old_prompts_follow_their_meaning_into_scene_modes(self):
+        from spoken.config.migration import migrate_to_v5
+
+        old = {
+            "app": {"config_version": 4},
+            "mode": {"default": "D"},
+            "modes": {
+                "A": {"name": "原声直出", "prompt": ""},
+                "B": {"name": "日常聊天", "prompt": "chat"},
+                "C": {"name": "工作沟通", "prompt": "work"},
+                "D": {"name": "AI 指令", "prompt": "agent"},
+                "E": {"name": "文档写作", "prompt": "formal"},
+                "F": {"name": "英文翻译", "prompt": "translation"},
             },
         }
+        new = migrate_to_v5(old)
+        self.assertEqual(new["mode"]["default"], "G")
+        self.assertEqual(new["modes"]["D"]["prompt"], "formal")
+        self.assertEqual(new["modes"]["G"]["prompt"], "agent")
+        self.assertEqual(new["modes"]["E"]["prompt"], "")
+        self.assertEqual(new["modes"]["F"]["prompt"], "")
+        self.assertEqual(new["personal_context"], {"enabled": True, "text": ""})
 
-        v3 = migrate_v2_to_v3(v2_config)
+    def test_old_translation_default_becomes_raw_plus_english_output(self):
+        from spoken.config.migration import migrate_to_v5
 
-        self.assertEqual(v3["hotkey"]["record_mode"], "toggle")
-        self.assertEqual(v3["hotkey"]["toggle_record"], "alt+r")
-        self.assertEqual(v3["asr"]["mode"], "realtime")
-        self.assertEqual(v3["asr"]["language"], "zh")
+        new = migrate_to_v5({
+            "app": {"config_version": 4},
+            "mode": {"default": "F"},
+            "modes": {mode: {"name": mode, "prompt": ""} for mode in "ABCDEF"},
+        })
+        self.assertEqual(new["mode"]["default"], "A")
+        self.assertEqual(new["ai"]["output_language"], "english")
 
-    def test_v3_defaults_added(self):
-        """V3 新增字段应使用默认值。"""
-        from spoken.config.migration import migrate_v2_to_v3
+    def test_unknown_sections_survive(self):
+        from spoken.config.migration import migrate_to_v5
 
-        v2_config = {
-            "asr": {"mode": "realtime"},
-        }
+        new = migrate_to_v5({"custom": {"value": 1}})
+        self.assertEqual(new["custom"]["value"], 1)
 
-        v3 = migrate_v2_to_v3(v2_config)
+    def test_v4_compatibility_alias_now_produces_current_schema(self):
+        from spoken.config.migration import migrate_to_v4
 
-        # V3 新增字段
-        self.assertEqual(v3["asr"]["fallback_order"], "meituan, xunfei, windows")
-        self.assertEqual(v3["asr"]["long_audio_threshold_sec"], 60.0)
-        self.assertEqual(v3["asr"]["max_audio_duration_sec"], 600.0)
-        self.assertEqual(v3["asr"]["meituan"]["endpoint"], "wss://asr.sankuai.com/v1/realtime")
+        self.assertEqual(migrate_to_v4({})["app"]["config_version"], 5)
 
-    def test_detect_v3_config(self):
-        """应正确检测 V3 配置。"""
+    def test_version_detection(self):
         from spoken.config.migration import detect_config_version
 
-        v3_config = {
-            "asr": {
-                "fallback_order": "xunfei",
-            },
-        }
-        self.assertEqual(detect_config_version(v3_config), "v3")
-
-    def test_detect_v2_config(self):
-        """应正确检测 V2 配置。"""
-        from spoken.config.migration import detect_config_version
-
-        v2_config = {
-            "asr": {
-                "mode": "realtime",
-            },
-        }
-        self.assertEqual(detect_config_version(v2_config), "v2")
-
-    def test_migrate_if_needed_v2(self):
-        """V2 配置应自动迁移。"""
-        from spoken.config.migration import migrate_if_needed
-
-        v2_config = {"asr": {"mode": "realtime"}}
-        v3 = migrate_if_needed(v2_config)
-
-        self.assertIn("fallback_order", v3["asr"])
-
-    def test_migrate_if_needed_v3(self):
-        """V3 配置应保持不变。"""
-        from spoken.config.migration import migrate_if_needed
-
-        v3_config = {
-            "asr": {
-                "fallback_order": "meituan",
-                "meituan": {"endpoint": "custom"},
-            },
-        }
-        result = migrate_if_needed(v3_config)
-
-        self.assertEqual(result["asr"]["meituan"]["endpoint"], "custom")
-
-
-class TestConfigForwardCompatibility(unittest.TestCase):
-    """Property 3: 测试配置向前兼容。"""
-
-    def test_unknown_keys_preserved(self):
-        """未知键应被保留。"""
-        from spoken.config.migration import migrate_v2_to_v3
-
-        v2_config = {
-            "asr": {"mode": "realtime"},
-            "custom_section": {"custom_key": "custom_value"},
-        }
-
-        v3 = migrate_v2_to_v3(v2_config)
-
-        # 未知键可能不在迁移结果中，但迁移过程不应报错
-        self.assertIsNotNone(v3)
-
-    def test_empty_config_migrated(self):
-        """空配置应能迁移为仅含默认值的配置。"""
-        from spoken.config.migration import migrate_v2_to_v3
-
-        v3 = migrate_v2_to_v3({})
-
-        # 应包含所有 V3 默认值
-        self.assertIn("asr", v3)
-        self.assertIn("fallback_order", v3["asr"])
+        self.assertEqual(detect_config_version({"app": {"config_version": 5}}), "v5")
+        self.assertEqual(detect_config_version({"app": {"config_version": 4}}), "v4")
+        self.assertEqual(detect_config_version({"asr": {"fallback_order": "windows"}}), "v3")
+        self.assertEqual(detect_config_version({}), "v2")
 
 
 if __name__ == "__main__":

@@ -29,11 +29,15 @@ class AIClient:
         api_key: str = "",
         model: str = "gpt-4o-mini",
         timeout_sec: float = 10.0,
+        stream: bool = True,
+        enable_thinking: Optional[bool] = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._model = model
         self._timeout_sec = timeout_sec
+        self._default_stream = bool(stream)
+        self._enable_thinking = enable_thinking
         self._client: Optional[object] = None
 
     def request(
@@ -41,7 +45,7 @@ class AIClient:
         system_prompt: str,
         user_text: str,
         *,
-        stream: bool = False,
+        stream: Optional[bool] = None,
         on_chunk: Optional[Callable[[str], None]] = None,
         interrupt_event: Optional[threading.Event] = None,
     ) -> dict:
@@ -68,25 +72,31 @@ class AIClient:
             raise ImportError("openai 库未安装，请运行: pip install openai") from e
 
         client = self._get_or_create_client(OpenAI)
+        use_stream = self._default_stream if stream is None else bool(stream)
 
         logger.debug(
             "AI 请求: base_url=%s model=%s stream=%s",
             self._base_url,
             self._model,
-            stream,
+            use_stream,
         )
 
-        response = client.chat.completions.create(
-            model=self._model,
-            messages=[
+        request_options = {
+            "model": self._model,
+            "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_text},
             ],
-            temperature=0.3,
-            stream=stream,
+            "temperature": 0.3,
+            "stream": use_stream,
+        }
+        if self._enable_thinking is not None:
+            request_options["extra_body"] = {"enable_thinking": self._enable_thinking}
+        response = client.chat.completions.create(
+            **request_options,
         )
 
-        if stream:
+        if use_stream:
             return self._handle_stream(response, on_chunk, interrupt_event)
         else:
             return self._handle_blocking(response)
@@ -140,8 +150,7 @@ class AIClient:
         if self._client is None:
             if not self._api_key:
                 raise RuntimeError(
-                    "AI API Key 未配置。请在 config.toml 中设置 [ai].api_key，"
-                    "或设置环境变量 SPOKEN_AI_API_KEY"
+                    "AI API Key 未配置。请在 Spoken 设置中心保存凭据。"
                 )
             self._client = OpenAI_cls(
                 base_url=self._base_url,

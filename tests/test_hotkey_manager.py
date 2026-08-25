@@ -13,7 +13,77 @@ import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
-from spoken.hotkey.manager import HotkeyManager, PushToTalkHotkey, ToggleRecordHotkey
+from spoken.hotkey.manager import (
+    HotkeyManager,
+    PushToTalkHotkey,
+    ToggleRecordHotkey,
+    _NativeHotkeyMatcher,
+    _native_hotkey_parts,
+    normalize_record_hotkey,
+)
+
+
+class TestHotkeyValidation(unittest.TestCase):
+    def test_normalizes_modifier_order_and_aliases(self):
+        self.assertEqual(normalize_record_hotkey(" Shift + Control + X "), "ctrl+shift+x")
+
+    def test_allows_function_key(self):
+        self.assertEqual(normalize_record_hotkey("F8"), "f8")
+        modifiers, vk = _native_hotkey_parts("f8")
+        self.assertEqual(modifiers, 0x4000)
+        self.assertEqual(vk, 0x77)
+
+    def test_native_parser_maps_modifier_and_letter(self):
+        modifiers, vk = _native_hotkey_parts("ctrl+shift+x")
+        self.assertEqual(modifiers, 0x4000 | 0x0002 | 0x0004)
+        self.assertEqual(vk, ord("X"))
+
+    def test_rejects_reserved_and_unsafe_single_keys(self):
+        for combo in ("esc", "alt+tab", "win+space", "a", "ctrl+alt+delete"):
+            with self.subTest(combo=combo):
+                with self.assertRaises(ValueError):
+                    normalize_record_hotkey(combo)
+
+
+class TestNativeHotkeyMatcher(unittest.TestCase):
+    def test_alt_r_matches_once_until_main_key_released(self):
+        matcher = _NativeHotkeyMatcher([(0x0001, ord("R"))])
+        self.assertEqual(matcher.feed(0xA4, True), [])
+        self.assertEqual(matcher.feed(ord("R"), True, alt_down=True), [0])
+        self.assertEqual(matcher.feed(ord("R"), True, alt_down=True), [])
+        self.assertEqual(matcher.feed(ord("R"), False, alt_down=True), [])
+        self.assertEqual(matcher.feed(ord("R"), True, alt_down=True), [0])
+
+    def test_modifier_order_does_not_matter(self):
+        matcher = _NativeHotkeyMatcher([(0x0003, ord("R"))])
+        matcher.feed(0xA4, True)
+        matcher.feed(0xA2, True)
+        self.assertEqual(matcher.feed(ord("R"), True, alt_down=True), [0])
+
+    def test_missing_or_extra_modifier_does_not_match(self):
+        matcher = _NativeHotkeyMatcher([(0x0001, ord("R"))])
+        self.assertEqual(matcher.feed(ord("R"), True), [])
+        matcher.feed(ord("R"), False)
+        matcher.feed(0xA4, True)
+        matcher.feed(0xA2, True)
+        self.assertEqual(matcher.feed(ord("R"), True, alt_down=True), [])
+
+    def test_escape_is_debounced_and_rearms_on_keyup(self):
+        matcher = _NativeHotkeyMatcher([(0, 0x1B)])
+        self.assertEqual(matcher.feed(0x1B, True), [0])
+        self.assertEqual(matcher.feed(0x1B, True), [])
+        self.assertEqual(matcher.feed(0x1B, False), [])
+        self.assertEqual(matcher.feed(0x1B, True), [0])
+
+    def test_one_hundred_toggle_cycles_do_not_lose_events(self):
+        matcher = _NativeHotkeyMatcher([(0x0001, ord("R"))])
+        hits = 0
+        for _ in range(100):
+            matcher.feed(0xA4, True)
+            hits += len(matcher.feed(ord("R"), True, alt_down=True))
+            matcher.feed(ord("R"), False, alt_down=True)
+            matcher.feed(0xA4, False)
+        self.assertEqual(hits, 100)
 
 
 class TestHotkeyManager(unittest.TestCase):
@@ -68,6 +138,18 @@ class TestHotkeyManager(unittest.TestCase):
         hook_fn = MagicMock()
         manager.register_raw_hook(hook_fn)
         self.assertIn(hook_fn, manager._raw_hooks)
+
+    def test_start_rolls_back_all_hooks_when_binding_fails(self):
+        manager = HotkeyManager()
+        manager.register("alt+a", MagicMock())
+        fake_keyboard = MagicMock()
+        fake_keyboard.add_hotkey.side_effect = RuntimeError("occupied")
+        with patch("spoken.hotkey.manager.sys.platform", "linux"), patch.dict("sys.modules", {"keyboard": fake_keyboard}):
+            with self.assertRaises(RuntimeError):
+                manager.start()
+        self.assertFalse(manager.is_running)
+        self.assertEqual(manager._hooks, [])
+        fake_keyboard.unhook_all.assert_called_once()
 
 
 class TestPushToTalkHotkey(unittest.TestCase):
@@ -127,7 +209,11 @@ class TestPushToTalkHotkey(unittest.TestCase):
         event.name = "r"
 
         with patch.object(ptt, "_modifiers_held", return_value=True):
-            ptt.handle_event(event)
+            # The real watcher polls the physical keyboard and may immediately
+            # observe "r" as released in CI. This unit test covers key-down
+            # state only; watcher behavior has separate tests.
+            with patch.object(ptt, "_start_release_watcher"):
+                ptt.handle_event(event)
 
         self.assertTrue(ptt.is_recording)
 

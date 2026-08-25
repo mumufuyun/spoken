@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""
+r"""
 Spoken PyInstaller 打包配置
 
 用法:
@@ -29,12 +29,14 @@ project_root = os.path.dirname(spec_dir)
 datas = [
     # 默认配置文件（打包后位于 _MEIPASS/spoken/config/defaults.toml）
     (os.path.join(spec_dir, "config", "defaults.toml"), "spoken/config"),
+    (os.path.join(spec_dir, "ui", "*.html"), "spoken/ui"),
+    (os.path.join(spec_dir, "ui", "*.css"), "spoken/ui"),
+    (os.path.join(spec_dir, "ui", "*.js"), "spoken/ui"),
 ]
 
 # 隐藏导入：动态导入的模块
 hiddenimports = [
     "pystray._win32",
-    "pywebview",
     "webview",
     "openai",
     "keyboard",
@@ -48,14 +50,14 @@ hiddenimports = [
     "tomli",
     "tomli_w",
     "websockets",
-    "httpx",
     "jiter",
-    "distro",
     # Windows 特定
     "ctypes",
     "ctypes.wintypes",
     "clr",
     "pythonnet",
+    "win32cred",
+    "win32timezone",
     "webview.http",
     "webview.util",
     "webview.screen",
@@ -64,10 +66,12 @@ hiddenimports = [
     "webview.localization",
     # 项目内部模块（防止打包时遗漏）
     "spoken.config.settings",
-    "spoken.config.defaults",
+    "spoken.config.credentials",
+    "spoken.config.presets",
     "spoken.asr.engine",
     "spoken.asr.windows_speech",
-    "spoken.asr.xunfei_realtime",
+    "spoken.asr.qwen_protocol",
+    "spoken.asr.qwen_realtime",
     "spoken.audio.capture",
     "spoken.audio.devices",
     "spoken.injector.base",
@@ -94,6 +98,10 @@ hiddenimports = [
     "spoken.asr.manager",
     "spoken.injector.registry",
     "spoken.overlay.diagnose",
+    "spoken.core.asr_service",
+    "spoken.core.settings_service",
+    "spoken.ui.host",
+    "spoken.ui.settings_window",
 ]
 
 # 排除：测试文件、开发工具、过大的调试符号

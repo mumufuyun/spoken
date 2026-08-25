@@ -3,7 +3,7 @@ spoken/state.py
 应用状态控制器 — 管理 Spoken 的运行时状态。
 
 职责：
-  - 维护当前工作模式（A/B/C/D/E/F）
+  - 维护当前工作模式（A/B/C/D/E/F/G）
   - 维护当前处理状态（ready/recording/recognizing/ai_processing/injecting/error）
   - 通知 UI 层（托盘、浮窗）状态变更
   - 模式切换与持久化
@@ -38,31 +38,34 @@ class AppState(str, Enum):
 
 class WorkMode(str, Enum):
     """工作模式。"""
-    DIRECT          = "A"  # 直接注入
-    POLISH          = "B"  # 润色优化
-    TO_PROMPT       = "C"  # 转 Prompt
-    TRANSLATE       = "D"  # 翻译为英文
-    MEETING_MINUTES = "E"  # 会议纪要
-    STRUCTURED      = "F"  # 内容结构化整理
+    DIRECT             = "A"  # 原样转写
+    CHAT               = "B"  # 日常聊天
+    WORK_COMMUNICATION = "C"  # 工作沟通
+    FORMAL_DOCUMENT    = "D"  # 正式材料
+    MEETING_NOTES      = "E"  # 会议记录
+    CONTENT_SHARE      = "F"  # 内容分享
+    AI_INSTRUCTION     = "G"  # Agent 指令
 
 
 # 模式循环顺序
 _MODE_CYCLE = {
-    WorkMode.DIRECT: WorkMode.POLISH,
-    WorkMode.POLISH: WorkMode.TO_PROMPT,
-    WorkMode.TO_PROMPT: WorkMode.TRANSLATE,
-    WorkMode.TRANSLATE: WorkMode.MEETING_MINUTES,
-    WorkMode.MEETING_MINUTES: WorkMode.STRUCTURED,
-    WorkMode.STRUCTURED: WorkMode.DIRECT,
+    WorkMode.DIRECT: WorkMode.CHAT,
+    WorkMode.CHAT: WorkMode.WORK_COMMUNICATION,
+    WorkMode.WORK_COMMUNICATION: WorkMode.FORMAL_DOCUMENT,
+    WorkMode.FORMAL_DOCUMENT: WorkMode.MEETING_NOTES,
+    WorkMode.MEETING_NOTES: WorkMode.CONTENT_SHARE,
+    WorkMode.CONTENT_SHARE: WorkMode.AI_INSTRUCTION,
+    WorkMode.AI_INSTRUCTION: WorkMode.DIRECT,
 }
 
 MODE_NAMES = {
-    "A": "直接注入",
-    "B": "润色优化",
-    "C": "转 Prompt",
-    "D": "翻译英文",
-    "E": "会议纪要",
-    "F": "内容结构化",
+    "A": "原样转写",
+    "B": "日常聊天",
+    "C": "工作沟通",
+    "D": "正式材料",
+    "E": "会议记录",
+    "F": "内容分享",
+    "G": "Agent 指令",
 }
 
 
@@ -107,7 +110,7 @@ class StateController:
         settings=None,  # Settings 实例（可选，用于持久化）
     ) -> None:
         self._state = AppState.READY
-        self._mode = WorkMode(initial_mode) if initial_mode in ("A", "B", "C", "D", "E", "F") else WorkMode.DIRECT
+        self._mode = WorkMode(initial_mode) if initial_mode in tuple("ABCDEFG") else WorkMode.DIRECT
         self._settings = settings
         self._observers: List[StateObserver] = []
         self._lock = threading.Lock()
@@ -126,7 +129,7 @@ class StateController:
 
     @property
     def mode_str(self) -> str:
-        """当前工作模式字符串（A-F）。"""
+        """当前工作模式字符串（A-G）。"""
         return self._mode.value
 
     def set_state(self, state: AppState | str) -> None:
@@ -154,10 +157,14 @@ class StateController:
         """设置工作模式。
 
         Args:
-            mode: "A" / "B" / "C" / "D" / "E" / "F"
+            mode: "A" 到 "G"
         """
-        if mode not in ("A", "B", "C", "D", "E", "F"):
+        if mode not in tuple("ABCDEFG"):
             logger.warning("无效的工作模式: %s", mode)
+            return
+        enabled = self._enabled_modes()
+        if mode not in enabled:
+            logger.warning("工作模式 %s 已禁用", mode)
             return
 
         with self._lock:
@@ -170,14 +177,33 @@ class StateController:
             self._notify_mode(mode)
 
     def cycle_mode(self) -> str:
-        """循环切换工作模式 A → B → C → D → E → F → A。
+        """循环切换工作模式 A → B → C → D → E → F → G → A。
 
         Returns:
             切换后的模式字符串
         """
-        new_mode = _MODE_CYCLE[self._mode]
-        self.set_mode(new_mode.value)
-        return new_mode.value
+        modes = self._enabled_modes()
+        current = self._mode.value
+        index = modes.index(current) if current in modes else -1
+        new_mode = modes[(index + 1) % len(modes)]
+        self.set_mode(new_mode)
+        return new_mode
+
+    def _enabled_modes(self) -> list[str]:
+        if not self._settings:
+            return list("ABCDEFG")
+        modes = self._settings.get_section("modes")
+        if not isinstance(modes, dict) or not modes:
+            return list("ABCDEFG")
+        ordered = sorted(
+            (
+                (mode, data) for mode, data in modes.items()
+                if mode in "ABCDEFG" and isinstance(data, dict) and (mode == "A" or data.get("enabled", True))
+            ),
+            key=lambda item: (int(item[1].get("order", 999)), item[0]),
+        )
+        result = [mode for mode, _ in ordered]
+        return result or ["A"]
 
     # ── 观察者管理 ────────────────────────────────────────────────
 

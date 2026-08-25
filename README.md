@@ -1,166 +1,72 @@
-# Spoken — Windows 全局语音输入工具
+# Spoken
 
-按住热键说话，松手后文字自动输入到当前光标位置。支持 AI 润色、翻译、摘要等 6 种模式。
+Spoken 是 Windows 11 全局语音输入工具：按下热键说话，识别结果可直接注入当前窗口，也可以按日常聊天、工作沟通、正式材料、会议记录、内容分享或 Agent 指令等实际使用场景处理。
 
----
+## 功能
 
-## 快速开始
+- Windows Speech 开箱即用，不需要云端密钥。
+- 可选 Qwen-ASR-Realtime 流式识别，支持实时文字和 Windows 自动降级。
+- 固定使用阿里云百炼 Qwen-ASR-Realtime 与 DeepSeek Flash 后处理，设置页只需填写一枚 DashScope API Key。
+- A-G 七个稳定模式：原样转写，以及六个可修改名称、Prompt、启用状态和顺序的 AI 应用场景。
+- 支持个人背景资料，用于术语消歧、语气适配和理解表达习惯；称呼字段在发送前自动过滤。
+- 翻译改为独立的输出语言选项，可与任意应用场景组合。
+- Fluent 2 录音浮窗与六页设置中心。
+- API Key 保存到 Windows Credential Manager，不写入 TOML 或日志。
+- SendInput 与剪贴板双路径文本注入。
 
-1. **运行**：双击 `Spoken.exe`
-2. **说话**：按住 `Alt + R`（默认热键），对着麦克风说话
-3. **松手**：文字自动输入到当前窗口的光标处
+## 开发运行
 
----
+需要 Python 3.12 和 Windows 11：
 
-## 六种输出模式
-
-按 `Alt + M` 循环切换：
-
-| 模式 | 名称 | 说明 |
-|------|------|------|
-| **A** | 直出 | 语音识别后直接输入，零延迟 |
-| **B** | 润色 | AI 修正语法、标点、错别字 |
-| **C** | 转 Prompt | 把口语描述转成结构化 AI 指令 |
-| **D** | 翻译 | 翻译成自然英文 |
-| **E** | 摘要 | 输出一段精炼摘要 |
-| **F** | 结构化纪要 | 按 主题/事项/待办/时间 组织 |
-
-> **提示**：AI 模式（B~F）需要联网。如果 AI 调用失败，会自动降级为 Mode A 直出。
-
----
-
-## 热键一览
-
-| 热键 | 功能 |
-|------|------|
-| `Alt + R` | 开始 / 停止录音 |
-| `Alt + M` | 切换模式（A→B→C→D→E→F→A） |
-| `Esc` | 中断当前处理 |
-
-热键可在配置文件中修改（见下文）。
-
----
-
-## 状态说明
-
-### 托盘图标颜色
-
-| 颜色 | 状态 | 含义 |
-|------|------|------|
-| 🟢 绿色 | ready | 就绪，等待录音 |
-| 🔵 蓝色 | starting | 正在启动语音引擎 |
-| 🔴 红色 | recording | 录音中 |
-| 🟡 黄色 | recognizing | 识别中 |
-| 🟣 紫色 | ai_processing | AI 处理中 |
-| 🔵 蓝色 | injecting | 正在注入文字 |
-| 🟠 橙色 | error | 发生错误 |
-
-### 浮窗状态条
-
-录音时屏幕底部会出现浮窗，实时显示识别内容和当前状态。
-
----
-
-## 配置说明
-
-用户配置文件路径：
-
-```
-%APPDATA%\Spoken\config.toml
-```
-
-### 常用配置示例
-
-```toml
-[hotkey]
-# 录音热键：toggle 模式（按一次开始，再按一次停止）
-toggle_record = "alt+r"
-# 模式切换
-switch_mode = "alt+m"
-# 中断
-interrupt = "esc"
-
-[asr]
-# 实时识别引擎：xunfei（讯飞）或 windows（Windows 原生）
-realtime_provider = "xunfei"
-
-[ai]
-# 是否启用 AI
-enabled = true
-# AI 接口地址（公司 Friday 平台）
-base_url = "https://aigc.sankuai.com/v1/openai/native"
-# AppID（Friday 平台使用纯数字 AppID）
-api_key = "22046856405852057673"
-# 模型名
-model = "gpt-4o-mini"
-# 超时秒数
- timeout_sec = 15
-
-[mode]
-# 默认启动模式
-default = "B"
-```
-
-### 修改热键
-
-常用热键写法：
-- `alt+r`、`ctrl+alt+r`
-- `win+space`（Win+空格）
-- `f1` ~ `f12`
-- `semicolon`（分号键）
-
----
-
-## 常见问题
-
-### 热键没反应
-- 检查是否与其他软件冲突
-- 某些场景（如注入管理员权限窗口）需要以管理员身份运行 Spoken
-
-### 无法注入文字
-- Spoken 会自动在 `SendInput` 和 `剪贴板` 之间切换
-- VS Code、Notion、Cursor 等应用默认走剪贴板方案
-
-### 录音不工作 / 没声音
-- 确认麦克风可用（Windows 设置 → 隐私 → 麦克风权限）
-- 如果使用 Windows 原生引擎，需在「隐私和安全性 → 语音」中开启「在线语音识别」
-- 讯飞引擎需要联网，确认网络正常
-
-### AI 返回 401 错误
-- 检查 `api_key` 是否正确（Friday 平台应为纯数字 AppID）
-- 如果设置过环境变量 `SPOKEN_AI_API_KEY`，确认它没有被旧的 MiniMax key 覆盖
-
-### 如何清除旧的环境变量
-
-PowerShell：
 ```powershell
-[Environment]::SetEnvironmentVariable("SPOKEN_AI_API_KEY", $null, "User")
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Set-Location ..
+.\spoken\.venv\Scripts\python.exe -m spoken
 ```
 
-或图形界面：Win + R → `sysdm.cpl` → 高级 → 环境变量 → 用户变量 → 删除 `SPOKEN_AI_API_KEY`
+默认热键：
 
----
+- `Alt+A`：按一次开始录音，再按一次停止并处理。
+- `Esc`：在启动、录音或 AI 处理期间随时取消，并立即隐藏浮窗。
 
-## 开发信息
+录音热键可在“设置 → 通用与快捷键”中修改。保存时会校验格式、系统保留组合及实际注册结果；应用失败会保留原热键和原配置。Esc 固定作为紧急取消键。
 
-### 源码运行
+托盘菜单中的“打开设置”可以配置模式、外观、文本注入和诊断。默认配置位于 [config/defaults.toml](config/defaults.toml)，用户配置写入 `%APPDATA%\Spoken\config.toml`。
 
-```bash
-cd D:\spoken
-py -3.12 -m pip install -r requirements.txt
-py -3.12 -m spoken
+## Qwen Realtime
+
+在“设置 → 语音识别”中选择 Qwen Realtime，输入 DashScope API Key 后先运行“测试连接”，再保存应用。默认配置为：
+
+- `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`
+- `qwen3-asr-flash-realtime`
+- PCM 16 kHz / 16-bit / mono
+- Server VAD，阈值 `0.2`，句尾静音 `500 ms`
+
+停止录音时客户端会发送 `session.finish` 并等待最终转写。Qwen 启动失败时，本次录音自动降级到 Windows Speech；冷却结束后会重新尝试首选引擎。
+
+## AI 后处理
+
+AI 固定使用 `https://dashscope.aliyuncs.com/compatible-mode/v1` 和 `deepseek-v4-flash-0731`。Mode A 是原样转写；B-G 分别对应日常聊天、工作沟通、正式材料、会议记录、内容分享和 Agent 指令，并在设置页完整展示内置 System Prompt。翻译不再占用模式，可在“输出语言”中选择英文、日文或韩文，与当前场景组合使用。
+
+“个人背景资料”默认启用但初始为空。它只在 B-G 等 AI 场景中加入系统提示，用于高置信度术语纠错和风格适配，不得被模型用于补写原文没有的事实、观点、承诺、负责人或截止时间。以“称呼：”开头的行会保存在本机，但发送给模型前自动过滤。Mode A 保留原语言时完全绕过 AI，也不会发送个人背景；若给 Mode A 选择翻译，则仅发送转写文本，不携带个人背景。AI 鉴权失败或超时时使用原始识别文本；按 Esc 主动取消时不会注入任何文字。
+
+## 安全说明
+
+- 仓库和默认配置不包含任何 API Key。
+- 密钥通过 pywin32 写入 Windows Credential Manager。
+- 设置页面只读取“是否已配置”，不会回显密钥。
+- 默认日志不记录 Authorization、音频、完整请求体或完整转写正文。
+- 从旧版升级时会在用户配置旁生成备份，随后删除讯飞、美团和明文密钥字段，并迁移到 V5 场景配置。
+- 个人背景保存在本机用户配置中；只有启用 AI 场景进行后处理时才发送给当前模型服务商，原样转写不会发送。
+
+如果旧版本凭据曾提交到 Git 历史或公开仓库，删除当前文件不能使其失效，请在对应服务端轮换凭据。
+
+## 测试与打包
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m PyInstaller spoken.spec --clean --noconfirm
 ```
 
-### 打包
-
-```bash
-.venv\Scripts\python.exe -m PyInstaller spoken.spec --clean --noconfirm
-```
-
-输出：`dist/Spoken.exe`
-
-### 测试
-
-```bash
-py -3.12 -m pytest -q
-```
+完整测试矩阵、验收阈值和真实数据授权边界见 [TEST_PLAN.md](TEST_PLAN.md)。打包结果位于 `dist\Spoken\Spoken.exe`。
